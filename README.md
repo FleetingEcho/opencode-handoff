@@ -35,17 +35,17 @@ Open opencode in a project and do whatever you were going to do. A background re
 
 ### The `handoff` tool
 
-opencode plugin-registered slash commands aren't reliably surfaced in 1.18.x, so interactive control is a **tool** the agent calls on request. Ask the agent "refresh the handoff" / "pin this" / "show handoff status" and it calls the tool:
+There is no slash command. opencode doesn't reliably surface plugin-registered slash commands in 1.18.x, so control is a tool the agent calls — you ask for it in plain language and the agent invokes it.
 
-| Action | What it does |
-|---|---|
-| `status` | Store path, current branch, event count, doc size, cursors, current pins, summarizer token usage |
-| `flush` | Refresh handoff.md right now |
-| `pin <note>` | Record a standing project rule — never rewritten, applies on **every branch**. Re-pinning is a no-op |
-| `unpin <substring>` | Remove a pin. An ambiguous match removes nothing and lists the candidates |
-| `distill` | Scan every branch's handoff of this project and extract candidate standing facts — returned for review; nothing is auto-pinned |
-| `reset` | Fresh document for a new task (pins are unaffected; old version recoverable in events.jsonl) |
-| `on` / `off` | Toggle collection, refresh, and injection |
+| Just say | Action | What it does |
+|---|---|---|
+| "reset the handoff" | `reset` | Fresh document for a new task. Pins are untouched (they're project-level); the old version is snapshotted into events.jsonl first |
+| "show handoff status" | `status` | Store path, branch, event count, doc size, cursors, token usage, and the current pins |
+| "flush the handoff" | `flush` | Refresh handoff.md right now instead of waiting for the threshold |
+| "pin this: <note>" | `pin` | Record a standing project rule — never rewritten, and applies on every branch. Re-pinning the same note is a no-op |
+| "unpin the deploy rule" | `unpin` | Remove a pin by substring. An ambiguous match removes nothing and lists the candidates |
+| "distill every branch into candidate pins" | `distill` | Scan every branch's handoff and extract candidate standing facts — returned as a numbered list for review; nothing is auto-pinned, so follow up with "pin 1, 3" for the ones you want |
+| "turn the handoff off" / "on" | `on` / `off` | Toggle collection, refresh, and injection |
 
 Auto-collection, auto-refresh, and auto-injection run regardless of the tool.
 
