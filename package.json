@@ -1,22 +1,31 @@
 {
   "name": "opencode-handoff",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
-  "description": "Self-maintaining handoff.md per working directory + git branch for opencode, stored under ~/.agent/agent-handoff (shared with pi-handoff). Hybrid char/turn auto-refresh trigger; fold budget capped via the chat.params hook.",
+  "description": "Self-maintaining handoff.md per working directory + git branch for opencode, stored under ~/.agent/agent-handoff (shared with pi-handoff). Hybrid char/turn auto-refresh trigger; fold budget capped via the chat.params hook; live status line in the app footer.",
   "license": "MIT",
   "keywords": ["opencode", "opencode-plugin", "handoff", "memory", "agent"],
-  "exports": { ".": "./index.ts" },
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./tui": "./tui.ts"
+  },
   "main": "./index.ts",
   "dependencies": {
-    "@opencode-ai/plugin": "^1.18.10",
-    "@opencode-ai/sdk": "^1.18.10"
+    "@opencode-ai/plugin": "^1.18.10"
   },
-  "//dependencies": "Real (not optional-peer) so a git/path install pulls @opencode-ai/plugin + @opencode-ai/sdk into the clone's node_modules, where bun can resolve them. These are the thin authoring SDK + client (tool schema descriptors + types), NOT the 180MB opencode runtime binary — so a second runtime is not introduced. opencode still executes the returned Hooks with its own loaded modules.",
+  "//dependencies": "Exactly one runtime dependency, because opencode installs a plugin's dependencies BEFORE it will load the plugin — every extra package is startup latency on every launch. @opencode-ai/plugin is the only import used for a value (`tool`), and opencode adds it to the install itself, so it costs nothing extra. Everything in devDependencies is typecheck-only and never installed by a consumer: @opencode-ai/sdk is type-only, and @opentui/* is only needed here for types + the test renderer — at runtime opencode's runtime-module bun plugin rewrites tui.ts's bare `@opentui/solid` import to its own embedded copy. That rewrite is why tui.ts uses createElement/setProp instead of JSX: a @jsxImportSource pragma is NOT a rewritable import specifier, so it would drag ~70MB of @opentui/* + babel + typescript into every install.",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun run test/port.test.ts"
+    "test": "bun run test/port.test.ts && bun run test/tui.test.ts"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0"
-  }
+    "@opencode-ai/sdk": "^1.18.10",
+    "@opentui/core": "^0.5.1",
+    "@opentui/keymap": "^0.5.1",
+    "@opentui/solid": "^0.5.1",
+    "@types/node": "^24.0.0",
+    "solid-js": "1.9.12"
+  },
+  "//devDependencies": "solid-js is pinned to 1.9.12 (not ^1.9.14): @opentui/keymap 0.5.1 declares an exact `solid-js@1.9.12` optional peer, and the ^1.9.14 range made plain `npm install` fail with ERESOLVE."
 }

@@ -138,6 +138,32 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	let lastRefreshOutcome: "refreshed" | "skipped" | "failed" = "skipped";
 	let activeAbort: AbortController | null = null;
 
+	// Live status bridge → state.json, read by the opencode-handoff-tui status
+	// line. The TUI plugin is a separate module (server and tui can't share a
+	// closure), so the in-memory refresh state is persisted here on every
+	// transition + a 1s heartbeat while busy.
+	let heartbeat: ReturnType<typeof setInterval> | null = null;
+	function writeState(): void {
+		store.writeStateSync({
+			busy, errors, lastOutcome: lastRefreshOutcome, lastModelSource,
+			model: lastModel?.modelID ?? null,
+			backlog: shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh),
+			branch: currentBranch, enabled: store.meta.enabled,
+			pendingChars: store.pendingChars, turnsSinceRefresh: store.turnsSinceRefresh,
+		});
+	}
+	function setBusy(b: boolean): void {
+		busy = b;
+		if (b && !heartbeat) {
+			heartbeat = setInterval(() => { if (busy) writeState(); }, 1000);
+			heartbeat.unref?.();
+		} else if (!b && heartbeat) {
+			clearInterval(heartbeat);
+			heartbeat = null;
+		}
+		writeState();
+	}
+
 	// ----------------------------------------------------- store adoption
 
 	/** Create + init the store for (directory, branch), wire collector/injector, recompute pending. */
@@ -153,6 +179,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		collector = new Collector(s);
 		injector = new Injector(s);
 		log(`adoptStore: branch=${branch} root=${s.root} events=${s.meta.nextSeq - 1} pending=${s.pendingChars}`);
+		writeState();
 		return s;
 	}
 
@@ -205,11 +232,11 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	async function runExclusive<T>(fn: () => Promise<T>): Promise<T | null> {
 		if (busy && inFlight) await inFlight.catch(() => {});
 		if (busy) return null;
-		busy = true;
+		setBusy(true);
 		try {
 			return await fn();
 		} finally {
-			busy = false;
+			setBusy(false);
 		}
 	}
 
@@ -242,6 +269,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					}
 					break;
 				}
+				writeState();
 			} while (!ac.signal.aborted && shouldAutoRefresh(s.pendingChars, s.turnsSinceRefresh));
 		});
 		inFlight = p.catch(() => {});
@@ -287,6 +315,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 			if (DEBUG()) console.error(`[opencode-handoff] chat.message sid=${inp.sessionID?.slice(0,12)} branch=${currentBranch} model=${inp.model ? inp.model.providerID+'/'+inp.model.modelID : 'undefined'} parts=${output.parts?.length}`);
 			const text = partsToText(output.parts as any);
 			if (text) collector.onUserPrompt(text);
+			writeState(); // publish the active model to the status line at turn start
 		} catch (e) {
 			log(String(e));
 		}
@@ -404,6 +433,8 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					}
 					collector.onTurnEnd(turnCounter++);
 					drain()?.catch(() => {}); // never block the event loop
+					writeState(); // refresh pending/backlog for the status line
+
 					break;
 				}
 				case "session.compacted": {
@@ -467,10 +498,12 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					case "on":
 						store.meta.enabled = true;
 						store.saveMetaSync();
+						writeState();
 						return "opencode-handoff: enabled";
 					case "off":
 						store.meta.enabled = false;
 						store.saveMetaSync();
+						writeState();
 						return "opencode-handoff: disabled (no collection, refresh, or injection)";
 				}
 			},
@@ -481,6 +514,11 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 
 	hooks.dispose = async () => {
 		try {
+			// Stop the status heartbeat and persist a final idle state so the TUI
+			// status line doesn't show "syncing" after this process exits.
+			if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+			busy = false;
+			writeState();
 			// Mark this owner as ended gracefully so a fast restart isn't mistaken
 			// for a concurrent writer. Best-effort: a crash skips this.
 			store.meta.endedAt = new Date().toISOString();
