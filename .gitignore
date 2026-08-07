@@ -1,0 +1,3 @@
+# symlinks into the local opencode install + install artifacts — must never be committed
+node_modules/
+bun.lock

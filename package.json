@@ -1,0 +1,22 @@
+{
+  "name": "opencode-handoff",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Self-maintaining handoff.md per working directory + git branch for opencode, stored under ~/.agent/agent-handoff (shared with pi-handoff). Hybrid char/turn auto-refresh trigger; fold budget capped via the chat.params hook.",
+  "license": "MIT",
+  "keywords": ["opencode", "opencode-plugin", "handoff", "memory", "agent"],
+  "exports": { ".": "./index.ts" },
+  "main": "./index.ts",
+  "dependencies": {
+    "@opencode-ai/plugin": "^1.18.10",
+    "@opencode-ai/sdk": "^1.18.10"
+  },
+  "//dependencies": "Real (not optional-peer) so a git/path install pulls @opencode-ai/plugin + @opencode-ai/sdk into the clone's node_modules, where bun can resolve them. These are the thin authoring SDK + client (tool schema descriptors + types), NOT the 180MB opencode runtime binary — so a second runtime is not introduced. opencode still executes the returned Hooks with its own loaded modules.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun run test/port.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0"
+  }
+}

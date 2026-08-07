@@ -1,0 +1,518 @@
+/**
+ * HandoffStore — on-disk persistence for opencode-handoff.
+ *
+ * Nothing is written into the project. Every working directory gets its own
+ * directory, named after its absolute path, holding exactly three files:
+ *
+ *   ~/.agent/agent-handoff/-home-zteng-work-Tools-TanWords/<branch-slug>/
+ *   ├── handoff.md     the handoff document (the point of all this)
+ *   ├── events.jsonl   append-only log of what happened (trimmed in place)
+ *   └── meta.json      cursors, telemetry, which project/branch this belongs to
+ *
+ * Each git branch gets its own subdirectory (and its own handoff.md), so
+ * switching branches switches handoffs; a non-git directory uses "default".
+ * The store root (~/.agent/agent-handoff) and on-disk format are shared with
+ * the pi-handoff extension, so a handoff written by one agent is read by the
+ * other — the point of the shared ~/.agent namespace. Previous versions of
+ * handoff.md are kept as `snapshot` records inside events.jsonl rather than
+ * as separate files.
+ *
+ * Writes are atomic: temp file -> rename.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, appendFileSync, writeFileSync, renameSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+
+export const HANDOFF_SECTIONS = [
+	"Current Goal",
+	"Progress",
+	"Decisions",
+	"Constraints",
+	"Open Questions",
+	"Active Files",
+	"Next Steps",
+] as const;
+
+/** Rough char budget (~6000 tokens @ ~4 chars/token). */
+export const HANDOFF_CAP_CHARS = 24_000;
+/** Cap on the serialized new-events payload fed to one refresh call. */
+export const NEW_EVENTS_CAP_CHARS = 30_000;
+
+/** Event-log trimming: oldest already-folded-in records are dropped in place. */
+const EVENTS_MAX_BYTES = 4 * 1024 * 1024;
+/** Trim down to this, not to the limit, so trimming is rare rather than constant. */
+const EVENTS_TARGET_BYTES = 2 * 1024 * 1024;
+const TRIM_CHECK_EVERY = 20;
+
+/**
+ * On graceful shutdown, clear events.jsonl entirely once it holds at least
+ * this many records — a clean slate for the next session. Below the threshold
+ * the log is left intact so recent snapshot history survives across restarts.
+ *
+ * DEFAULTS TO OFF (0) for opencode-handoff: the store is shared with pi-handoff
+ * (and any other agent) at ~/.agent/agent-handoff, so wiping the log on one
+ * agent's exit would discard events another concurrent agent still needs.
+ * Set OPENCODE_HANDOFF_EXIT_CLEAR_LINES to a positive number (e.g. 500) to
+ * enable the disk-hygiene wipe when you only ever run one agent at a time.
+ */
+const EVENTS_EXIT_CLEAR_LINES = (() => {
+	const raw = process.env.OPENCODE_HANDOFF_EXIT_CLEAR_LINES;
+	const parsed = raw !== undefined && raw.trim() !== "" ? Number.parseInt(raw, 10) : NaN;
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0; // default 0 (off) for the shared store
+})();
+
+const DEFAULT_PINNED =
+	"# Pinned\n\n- (pinned notes are written by the `handoff` tool's pin action and are never modified or removed by the summarizer)\n";
+
+const HANDOFF_SKELETON = `${HANDOFF_SECTIONS.map((s) => `# ${s}\n`).join("\n")}\n${DEFAULT_PINNED}`;
+
+/**
+ * Root of all per-project stores: $OPENCODE_HANDOFF_DIR, else ~/.agent/agent-handoff.
+ * Lives under a shared, tool-neutral ~/.agent root so other agents (pi-handoff,
+ * …) read the same handoff documents. The on-disk format is shared with
+ * pi-handoff, so a handoff written by one agent is read by the other.
+ */
+export function storeHome(): string {
+	const override = process.env.OPENCODE_HANDOFF_DIR?.trim();
+	if (override) {
+		const expanded = override.startsWith("~") ? join(homedir(), override.slice(1)) : override;
+		return isAbsolute(expanded) ? expanded : resolve(expanded);
+	}
+	return join(homedir(), ".agent", "agent-handoff");
+}
+
+/** Longest directory name most filesystems accept, minus room for a suffix. */
+const SLUG_MAX = 200;
+
+/**
+ * Directory name for a project: its absolute path with every non-portable
+ * character folded to `-`, e.g. `/home/zteng/work/Tools/TanWords` becomes
+ * `-home-zteng-work-Tools-TanWords`. The full path is the key, so two projects
+ * can never collide. Overlong paths keep their tail plus a hash of the whole.
+ */
+export function pathSlug(abs: string): string {
+	const flat = abs.replace(/[^A-Za-z0-9._-]+/g, "-") || "-";
+	if (flat.length <= SLUG_MAX) return flat;
+	const hash = createHash("sha256").update(abs).digest("hex").slice(0, 8);
+	return `${flat.slice(flat.length - SLUG_MAX)}-${hash}`;
+}
+
+/**
+ * Directory name for a git branch: the branch name with every non-portable
+ * character folded to `-` (so `feature/auth` → `feature-auth`). Branches whose
+ * names collide after sanitizing (e.g. `feature/x` and `feature-x`, both →
+ * `feature-x`) are disambiguated by resolveStoreRoot via a short hash.
+ * "default" for the empty/non-git case.
+ */
+export function branchSlug(branch: string): string {
+	const flat = branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
+	if (flat.length <= SLUG_MAX) return flat;
+	const hash = createHash("sha256").update(branch).digest("hex").slice(0, 8);
+	return `${flat.slice(flat.length - SLUG_MAX)}-${hash}`;
+}
+
+/** Read just the `branch` field from a store's meta.json, or null if absent/unreadable. */
+function readMetaBranch(metaPath: string): string | null {
+	try {
+		const m = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<Meta>;
+		return typeof m.branch === "string" && m.branch ? m.branch : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Per-project, per-branch store directory, derived from the working directory's
+ * absolute path and the current git branch. The working directory becomes a
+ * container directory; each branch gets a subdirectory inside it. If another
+ * branch already occupies the sanitized slug, a short hash is appended so the
+ * two can't clobber each other.
+ */
+export function resolveStoreRoot(cwd: string, branch: string): { root: string; projectPath: string; cwdSlug: string; branchSlug: string } {
+	let abs = resolve(cwd);
+	try {
+		abs = realpathSync(abs); // symlinked checkouts must map to one store
+	} catch {
+		// path may not exist yet — key off what we were given
+	}
+	const cwdSlug = pathSlug(abs);
+	const container = join(storeHome(), cwdSlug);
+	let bSlug = branchSlug(branch);
+	const candidate = join(container, bSlug);
+	if (existsSync(candidate)) {
+		const existing = readMetaBranch(join(candidate, "meta.json"));
+		if (existing && existing !== branch) {
+			bSlug = `${bSlug}-${createHash("sha256").update(branch).digest("hex").slice(0, 8)}`;
+		}
+	}
+	return { root: join(container, bSlug), projectPath: abs, cwdSlug, branchSlug: bSlug };
+}
+
+export interface HandoffEvent {
+	schemaVersion: number;
+	seq: number;
+	sessionId: string;
+	turn: number;
+	timestamp: string;
+	type: "turn_end" | "pin" | "reset" | "compact" | "snapshot";
+	excerpts?: Array<{ role: "user" | "assistant" | "tool"; text: string; toolName?: string; targetPath?: string }>;
+	changedFiles?: string[];
+	note?: string;
+	/** For `snapshot`: the full handoff.md text as it was before being overwritten. */
+	doc?: string;
+}
+
+export interface Meta {
+	schemaVersion: number;
+	/** Working directory this store belongs to (replaces the old project.json). */
+	projectPath: string;
+	/** Git branch this store is scoped to ("default" when not in a repo). */
+	branch: string;
+	createdAt: string;
+	sessionId: string;
+	/** OS pid of the session that last took ownership of this store. Used to tell a
+	 * genuinely concurrent writer (pid still alive) from a sequential restart. */
+	pid: number;
+	/** ISO timestamp set when the owner ended gracefully. Empty while a session is
+	 * live. Lets the next start tell a sequential handoff from a concurrent one
+	 * without a false-positive warning. */
+	endedAt: string;
+	nextSeq: number;
+	lastCollectedSeq: number;
+	lastRefreshedSeq: number;
+	summarizerUsage: { calls: number; totalTokens: number };
+	enabled: boolean;
+	updatedAt: string;
+}
+
+function defaultMeta(): Meta {
+	const now = new Date().toISOString();
+	return {
+		schemaVersion: 3,
+		projectPath: "",
+		branch: "",
+		createdAt: now,
+		sessionId: "",
+		pid: 0,
+		endedAt: "",
+		nextSeq: 1,
+		lastCollectedSeq: 0,
+		lastRefreshedSeq: 0,
+		summarizerUsage: { calls: 0, totalTokens: 0 },
+		enabled: true,
+		updatedAt: now,
+	};
+}
+
+export class HandoffStore {
+	readonly root: string;
+	readonly handoffPath: string;
+	readonly eventsPath: string;
+	readonly metaPath: string;
+	/** Working directory this store belongs to ("" when unknown). */
+	readonly projectPath: string;
+	/** Git branch this store is scoped to ("default" when not in a repo). */
+	readonly branch: string;
+	/** Slug of the working directory — the container under storeHome(). */
+	readonly cwdSlug: string;
+
+	meta: Meta = defaultMeta();
+	/** chars of turn_end excerpts collected since lastRefreshedSeq (maintained on append, recomputed on load) */
+	pendingChars = 0;
+	/** # of turn_end events collected since lastRefreshedSeq — the turn-count backstop for auto-refresh (maintained on append, recomputed on load). */
+	turnsSinceRefresh = 0;
+
+	constructor(root: string, projectPath = "", branch = "", cwdSlug = "") {
+		this.root = root;
+		this.projectPath = projectPath;
+		this.branch = branch;
+		this.cwdSlug = cwdSlug;
+		this.handoffPath = join(root, "handoff.md");
+		this.eventsPath = join(root, "events.jsonl");
+		this.metaPath = join(root, "meta.json");
+	}
+
+	/** Store for the given working directory + git branch, under ~/.agent/agent-handoff/<cwd-slug>/<branch-slug>/. */
+	static forCwdAndBranch(cwd: string, branch: string): HandoffStore {
+		const { root, projectPath, cwdSlug } = resolveStoreRoot(cwd, branch);
+		return new HandoffStore(root, projectPath, branch, cwdSlug);
+	}
+
+	/** Store for the given working directory on the "default" (non-git) branch. */
+	static forCwd(cwd: string): HandoffStore {
+		return HandoffStore.forCwdAndBranch(cwd, "default");
+	}
+
+	get exists(): boolean {
+		return existsSync(this.root);
+	}
+
+	initSync(): void {
+		mkdirSync(this.root, { recursive: true });
+		this.migrateFlatToBranch();
+		// Migrate legacy uppercase filename → lowercase. On a case-sensitive FS
+		// (Linux) the two are distinct files, so rename the old one over. On a
+		// case-insensitive FS (macOS/Windows) both names resolve to the same file
+		// already, so existsSync(handoff.md) is true and we skip — a no-op there.
+		// (The shared store is normally already lowercase from pi-handoff.)
+		const legacy = join(this.root, "HANDOFF.md");
+		if (!existsSync(this.handoffPath) && existsSync(legacy)) {
+			try { renameSync(legacy, this.handoffPath); } catch { /* best-effort */ }
+		}
+		if (!existsSync(this.eventsPath)) writeFileSync(this.eventsPath, "");
+		if (!existsSync(this.handoffPath)) this.atomicWriteSync(this.handoffPath, HANDOFF_SKELETON);
+		this.meta = this.loadMeta();
+		let changed = false;
+		if (!this.meta.projectPath && this.projectPath) {
+			this.meta.projectPath = this.projectPath;
+			changed = true;
+		}
+		if (!this.meta.branch && this.branch) {
+			this.meta.branch = this.branch;
+			changed = true;
+		}
+		if (changed) this.saveMetaSync();
+	}
+
+	/**
+	 * One-time move from the pre-v0.2.0 flat layout (~/.agent/agent-handoff/<cwd-slug>/
+	 * with handoff.md sitting directly inside the container) into this branch's
+	 * subdirectory. Fires only when the branch store has no handoff.md yet but the
+	 * container's flat handoff.md does, so it's safe to run every session and never
+	 * clobbers a store already at the new path. Best-effort: a failure falls through
+	 * to a fresh skeleton. The current branch inherits the pre-branch handoff;
+	 * other branches start fresh. Shared with pi-handoff v0.4.0 (same format).
+	 */
+	private migrateFlatToBranch(): void {
+		if (existsSync(this.handoffPath)) return; // branch store already populated
+		const container = dirname(this.root); // <storeHome>/<cwdSlug>
+		const flatHandoff = join(container, "handoff.md");
+		try {
+			if (!existsSync(flatHandoff) || !statSync(flatHandoff).isFile()) return;
+		} catch {
+			return;
+		}
+		try {
+			for (const name of ["handoff.md", "events.jsonl", "meta.json"] as const) {
+				const from = join(container, name);
+				if (existsSync(from) && statSync(from).isFile()) renameSync(from, join(this.root, name));
+			}
+		} catch {
+			// best-effort
+		}
+	}
+
+	loadMeta(): Meta {
+		try {
+			const raw = readFileSync(this.metaPath, "utf8");
+			return { ...defaultMeta(), ...(JSON.parse(raw) as Partial<Meta>) };
+		} catch {
+			return defaultMeta();
+		}
+	}
+
+	saveMetaSync(): void {
+		this.meta.updatedAt = new Date().toISOString();
+		this.atomicWriteSync(this.metaPath, JSON.stringify(this.meta, null, 2));
+	}
+
+	readHandoff(): string {
+		return this.readSafe(this.handoffPath);
+	}
+
+	private readSafe(path: string): string {
+		try {
+			return readFileSync(path, "utf8");
+		} catch {
+			return "";
+		}
+	}
+
+	// ---------------------------------------------------------------- events
+
+	appendEvent(ev: Omit<HandoffEvent, "seq" | "schemaVersion" | "timestamp">): HandoffEvent {
+		const full: HandoffEvent = {
+			schemaVersion: 2,
+			seq: this.meta.nextSeq++,
+			timestamp: new Date().toISOString(),
+			...ev,
+		};
+		appendFileSync(this.eventsPath, JSON.stringify(full) + "\n");
+		if (full.type === "turn_end") {
+			this.meta.lastCollectedSeq = full.seq;
+			this.pendingChars += (full.excerpts ?? []).reduce((n, e) => n + e.text.length, 0);
+			this.turnsSinceRefresh++;
+		}
+		this.saveMetaSync();
+		this.maybeTrimEvents();
+		return full;
+	}
+
+	/** All events with seq > afterSeq, tolerating a malformed tail line (crash during append). */
+	readEventsSince(afterSeq: number): HandoffEvent[] {
+		const out: HandoffEvent[] = [];
+		for (const line of this.readSafe(this.eventsPath).split("\n")) {
+			if (!line.trim()) continue;
+			try {
+				const ev = JSON.parse(line) as HandoffEvent;
+				if (typeof ev.seq === "number" && ev.seq > afterSeq) out.push(ev);
+			} catch {
+				// malformed line (interrupted write) — ignore and continue
+			}
+		}
+		return out;
+	}
+
+	/** Previous versions of handoff.md, newest first — the replacement for history/. */
+	readSnapshots(limit = 10): Array<{ seq: number; timestamp: string; doc: string }> {
+		const out: Array<{ seq: number; timestamp: string; doc: string }> = [];
+		for (const line of this.readSafe(this.eventsPath).split("\n")) {
+			if (!line.includes('"snapshot"')) continue; // cheap pre-filter
+			try {
+				const ev = JSON.parse(line) as HandoffEvent;
+				if (ev.type === "snapshot" && ev.doc) out.push({ seq: ev.seq, timestamp: ev.timestamp, doc: ev.doc });
+			} catch {
+				// ignore
+			}
+		}
+		return out.reverse().slice(0, limit);
+	}
+
+	markRefreshed(throughSeq: number): void {
+		this.meta.lastRefreshedSeq = throughSeq;
+		this.pendingChars = 0;
+		this.turnsSinceRefresh = 0;
+		this.saveMetaSync();
+	}
+
+	recordUsage(usage?: { input?: number; output?: number; totalTokens?: number }): void {
+		if (!usage) return;
+		this.meta.summarizerUsage.calls++;
+		this.meta.summarizerUsage.totalTokens += usage.totalTokens ?? (usage.input ?? 0) + (usage.output ?? 0);
+	}
+
+	/**
+	 * Keep the log bounded by dropping its oldest lines in place — no archive
+	 * files. Only records already folded into handoff.md are eligible, so a
+	 * pending refresh never loses its input.
+	 */
+	private maybeTrimEvents(): void {
+		if (this.meta.nextSeq % TRIM_CHECK_EVERY !== 0) return;
+		try {
+			if (statSync(this.eventsPath).size <= EVENTS_MAX_BYTES) return;
+			const lines = this.readSafe(this.eventsPath).split("\n").filter((l) => l.trim());
+			// walk back from the newest line, keeping lines until the byte target is met
+			let cut = lines.length;
+			let kept = 0;
+			while (cut > 0 && kept + lines[cut - 1].length + 1 <= EVENTS_TARGET_BYTES) {
+				kept += lines[cut - 1].length + 1;
+				cut--;
+			}
+			while (cut > 0) {
+				// never drop a record a future refresh still needs
+				const seq = seqOf(lines[cut - 1]);
+				if (seq !== null && seq <= this.meta.lastRefreshedSeq) break;
+				cut--;
+			}
+			if (cut === 0) return;
+			this.atomicWriteSync(this.eventsPath, lines.slice(cut).join("\n") + "\n");
+		} catch {
+			// trimming is best-effort — never fatal
+		}
+	}
+
+	/**
+	 * On graceful shutdown, drop the whole event log if it has grown to at least
+	 * EVENTS_EXIT_CLEAR_LINES records, for a clean slate next session. Returns
+	 * true if it cleared. Best-effort: a failure never fatalizes shutdown. Below
+	 * the threshold the log is kept so short sessions retain snapshot history.
+	 * DEFAULTS TO OFF for the shared store (see EVENTS_EXIT_CLEAR_LINES).
+	 */
+	clearEventsOnShutdownIfLarge(): boolean {
+		if (EVENTS_EXIT_CLEAR_LINES <= 0) return false;
+		try {
+			const lines = this.readSafe(this.eventsPath).split("\n").filter((l) => l.trim());
+			if (lines.length < EVENTS_EXIT_CLEAR_LINES) return false;
+			this.atomicWriteSync(this.eventsPath, "");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	// ------------------------------------------------------- curated document
+
+	/** Split the doc into the LLM-managed body and the program-managed Pinned section. */
+	splitPinned(doc: string): { body: string; pinned: string | null } {
+		const idx = doc.search(/^# Pinned\s*$/m);
+		if (idx < 0) return { body: doc, pinned: null };
+		return { body: doc.slice(0, idx).trimEnd(), pinned: doc.slice(idx).trimEnd() + "\n" };
+	}
+
+	/** Assemble the final doc: LLM output + re-attached Pinned. */
+	composeHandoff(llmBody: string): string {
+		const { pinned } = this.splitPinned(this.readHandoff());
+		return `${llmBody.trimEnd()}\n\n---\n\n${pinned ?? DEFAULT_PINNED}`;
+	}
+
+	appendPinned(note: string): void {
+		const { body, pinned } = this.splitPinned(this.readHandoff());
+		const next = `${(pinned ?? DEFAULT_PINNED).trimEnd()}\n- ${note.replace(/\n+/g, " ").trim()}\n`;
+		this.atomicWriteSync(this.handoffPath, `${body.trimEnd()}\n\n---\n\n${next}`);
+	}
+
+	/** Write a refreshed handoff (snapshotting the old one into the log). llmBody must already be validated. */
+	writeHandoff(llmBody: string, opts: { snapshot: boolean }): void {
+		if (opts.snapshot) this.snapshot();
+		this.atomicWriteSync(this.handoffPath, this.composeHandoff(llmBody));
+	}
+
+	/** Start a fresh handoff for a new task, keeping the Pinned section. */
+	resetKeepingPinned(): void {
+		const { pinned } = this.splitPinned(this.readHandoff());
+		this.snapshot();
+		this.atomicWriteSync(this.handoffPath, HANDOFF_SKELETON.replace(DEFAULT_PINNED, (pinned ?? DEFAULT_PINNED).trimEnd() + "\n"));
+	}
+
+	/** Record the current document into the event log before it is overwritten. */
+	private snapshot(): void {
+		try {
+			const doc = this.readHandoff();
+			if (!HandoffStore.hasRealContent(doc)) return; // nothing worth keeping
+			this.appendEvent({ sessionId: this.meta.sessionId, turn: -1, type: "snapshot", doc });
+		} catch {
+			// snapshot failure must not block a write
+		}
+	}
+
+	// ---------------------------------------------------------------- helpers
+
+	private atomicWriteSync(path: string, content: string): void {
+		const tmp = `${path}.${process.pid}.tmp`;
+		writeFileSync(tmp, content);
+		renameSync(tmp, path);
+	}
+
+	/** Doc has meaningful content beyond section headings / placeholder pins. */
+	static hasRealContent(doc: string): boolean {
+		const body = doc
+			.split("\n")
+			.filter((l) => !l.startsWith("#") && l.trim() !== "---" && !l.startsWith("- (pinned notes"))
+			.join("")
+			.trim();
+		return body.length >= 24;
+	}
+}
+
+function seqOf(line: string): number | null {
+	try {
+		const seq = (JSON.parse(line) as HandoffEvent).seq;
+		return typeof seq === "number" ? seq : null;
+	} catch {
+		return null;
+	}
+}
+
+export { HANDOFF_SKELETON };
