@@ -26,7 +26,7 @@
  *
  * Interactive control: opencode plugin-registered slash commands aren't
  * reliably surfaced, so control is exposed as a `handoff` TOOL the agent
- * calls on request (status | flush | pin | unpin | distill | reset | on | off).
+ * calls on request (status | flush | pin | unpin | distill | clear | on | off).
  * `distill` scans every branch's handoff and returns candidate standing facts
  * for review — opencode has no interactive yes/no confirm, so nothing is
  * auto-pinned; the user pins the ones they want with action=pin.
@@ -183,32 +183,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	let lastRefreshOutcome: "refreshed" | "skipped" | "failed" = "skipped";
 	let activeAbort: AbortController | null = null;
 
-	// Live status bridge → state.json, read by the opencode-handoff-tui status
-	// line. The TUI plugin is a separate module (server and tui can't share a
-	// closure), so the in-memory refresh state is persisted here on every
-	// transition + a 1s heartbeat while busy.
-	let heartbeat: ReturnType<typeof setInterval> | null = null;
-	function writeState(): void {
-		store.writeStateSync({
-			busy, errors, lastOutcome: lastRefreshOutcome, lastModelSource,
-			model: lastModel?.modelID ?? null,
-			backlog: shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh),
-			branch: currentBranch, enabled: store.meta.enabled,
-			pendingChars: store.pendingChars, turnsSinceRefresh: store.turnsSinceRefresh,
-		});
-	}
-	function setBusy(b: boolean): void {
-		busy = b;
-		if (b && !heartbeat) {
-			heartbeat = setInterval(() => { if (busy) writeState(); }, 1000);
-			heartbeat.unref?.();
-		} else if (!b && heartbeat) {
-			clearInterval(heartbeat);
-			heartbeat = null;
-		}
-		writeState();
-	}
-
 	// ----------------------------------------------------- store adoption
 
 	/** Create + init the store for (directory, branch), wire collector/injector, recompute pending. */
@@ -228,7 +202,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		collector = new Collector(s);
 		injector = new Injector(s);
 		log(`adoptStore: branch=${branch} root=${s.root} events=${s.meta.nextSeq - 1} pending=${s.pendingChars}`);
-		writeState();
 		return s;
 	}
 
@@ -281,11 +254,11 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	async function runExclusive<T>(fn: () => Promise<T>): Promise<T | null> {
 		if (busy && inFlight) await inFlight.catch(() => {});
 		if (busy) return null;
-		setBusy(true);
+		busy = true;
 		try {
 			return await fn();
 		} finally {
-			setBusy(false);
+			busy = false;
 		}
 	}
 
@@ -318,7 +291,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					}
 					break;
 				}
-				writeState();
 			} while (!ac.signal.aborted && shouldAutoRefresh(s.pendingChars, s.turnsSinceRefresh));
 		});
 		inFlight = p.catch(() => {});
@@ -340,10 +312,10 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		}
 	}
 
-	function resetHandoff(): void {
-		store.appendEvent({ sessionId: store.meta.sessionId, turn: -1, type: "reset" });
-		store.resetTaskState(); // pins live in project.md and are not this branch's task state
-		store.markRefreshed(store.meta.nextSeq - 1); // pre-reset events are not re-merged
+	function clearHandoff(): void {
+		store.appendEvent({ sessionId: store.meta.sessionId, turn: -1, type: "clear" });
+		store.clearTaskState(); // pins live in project.md and are not this branch's task state
+		store.markRefreshed(store.meta.nextSeq - 1); // pre-clear events are not re-merged
 		store.saveMetaSync();
 	}
 
@@ -364,7 +336,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 			if (DEBUG()) console.error(`[opencode-handoff] chat.message sid=${inp.sessionID?.slice(0,12)} branch=${currentBranch} model=${inp.model ? inp.model.providerID+'/'+inp.model.modelID : 'undefined'} parts=${output.parts?.length}`);
 			const text = partsToText(output.parts as any);
 			if (text) collector.onUserPrompt(text);
-			writeState(); // publish the active model to the status line at turn start
 		} catch (e) {
 			log(String(e));
 		}
@@ -482,7 +453,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					}
 					collector.onTurnEnd(turnCounter++);
 					drain()?.catch(() => {}); // never block the event loop
-					writeState(); // refresh pending/backlog for the status line
 
 					break;
 				}
@@ -502,14 +472,14 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		handoff: tool({
 			description:
 				"Inspect and curate this project's persistent memory — the auto-maintained handoff.md (per branch) plus project.md standing rules shared by every branch and by other agents sharing this store (e.g. pi-handoff). " +
-				"Actions: 'status' (stats, store path, current pins), 'flush' (force a handoff.md refresh now — costs one background model call; rarely needed, e.g. before a risky operation), 'pin' (record a standing project rule — requires 'note'; applies on every branch; re-pinning is a no-op), 'unpin' (remove one — 'note' is a substring match; an ambiguous match removes nothing and lists the candidates), 'distill' (scan every branch's handoff and extract candidate standing facts — returns them for review; nothing is auto-pinned, so pin the ones you want with action=pin), 'reset' (start a fresh handoff for a new task — pins are unaffected), 'on' / 'off' (toggle collection, refresh, and injection). " +
+				"Actions: 'status' (stats, store path, current pins), 'flush' (force a handoff.md refresh now — costs one background model call; rarely needed, e.g. before a risky operation), 'pin' (record a standing project rule — requires 'note'; applies on every branch; re-pinning is a no-op), 'unpin' (remove one — 'note' is a substring match; an ambiguous match removes nothing and lists the candidates), 'distill' (scan every branch's handoff and extract candidate standing facts — returns them for review; nothing is auto-pinned, so pin the ones you want with action=pin), 'clear' (start a fresh handoff for a new task — pins are unaffected), 'on' / 'off' (toggle collection, refresh, and injection). " +
 				"WHEN TO PIN, on your own initiative: you are encouraged to pin without being asked when you learn something GENERAL about this project — true on every branch, still true after the current task, and costly to rediscover. Good pins: the actual command to run tests or the dev server when it is not obvious; where a shared library/component lives; deploy and release rules; hard prohibitions ('never edit src/generated/'); a stated user preference about how to work in this repo. " +
 				"Do NOT pin: anything about the current task or its progress (the handoff records that automatically), anything specific to one branch, one-off decisions, transient state, anything already stated in AGENTS.md/CLAUDE.md/README (it is already in your context), or secrets. " +
 				"Pins are permanent, apply to every branch, and are never rewritten by the summarizer — so prefer one durable sentence over a running commentary, and when in doubt, do not pin. " +
 				"Auto-collection, auto-refresh, and auto-injection run regardless of this tool.",
 			args: {
 				action: tool.schema
-					.enum(["status", "flush", "pin", "unpin", "distill", "reset", "on", "off"])
+					.enum(["status", "flush", "pin", "unpin", "distill", "clear", "on", "off"])
 					.describe("What to do with the handoff document."),
 				note: tool.schema
 					.string()
@@ -581,18 +551,16 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 							...res.candidates.map((c, i) => `${i + 1}. ${c}`),
 						].join("\n");
 					}
-					case "reset":
-						resetHandoff();
-						return "opencode-handoff: reset. Fresh handoff.md ready for the next task (pins are unaffected).";
+					case "clear":
+						clearHandoff();
+						return "opencode-handoff: clear. Fresh handoff.md ready for the next task (pins are unaffected).";
 					case "on":
 						store.meta.enabled = true;
 						store.saveMetaSync();
-						writeState();
 						return "opencode-handoff: enabled";
 					case "off":
 						store.meta.enabled = false;
 						store.saveMetaSync();
-						writeState();
 						return "opencode-handoff: disabled (no collection, refresh, or injection)";
 				}
 			},
@@ -603,11 +571,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 
 	hooks.dispose = async () => {
 		try {
-			// Stop the status heartbeat and persist a final idle state so the TUI
-			// status line doesn't show "syncing" after this process exits.
-			if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
 			busy = false;
-			writeState();
 			// Mark this owner as ended gracefully so a fast restart isn't mistaken
 			// for a concurrent writer. Best-effort: a crash skips this.
 			store.meta.endedAt = new Date().toISOString();

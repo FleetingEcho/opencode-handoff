@@ -258,11 +258,11 @@ console.log("\nproject.md two-tier pins + distill branch scan:");
 	check("removePinned disambiguated removes one", r3.removed !== null && r3.removed.includes("generated"));
 	eq("removePinned leaves one pin", sMain.pinnedNotes().length, 1);
 
-	// resetTaskState: handoff.md -> skeleton, project.md pins untouched.
+	// clearTaskState: handoff.md -> skeleton, project.md pins untouched.
 	sMain.writeHandoff("# Current Goal\n- wip on main\n\n# Progress\n- doing things here\n", { snapshot: false });
-	sMain.resetTaskState();
-	check("resetTaskState resets handoff.md to skeleton (no real content)", !HandoffStore.hasRealContent(sMain.readHandoff()));
-	check("resetTaskState keeps project.md pins", sMain.pinnedNotes().length === 1 && sMain.pinnedNotes().some((n) => n.includes("legacy")));
+	sMain.clearTaskState();
+	check("clearTaskState clears handoff.md to skeleton (no real content)", !HandoffStore.hasRealContent(sMain.readHandoff()));
+	check("clearTaskState keeps project.md pins", sMain.pinnedNotes().length === 1 && sMain.pinnedNotes().some((n) => n.includes("legacy")));
 
 	// listBranchDocs: real content on main + a second branch; an empty branch is skipped.
 	sMain.writeHandoff("# Current Goal\n- real work on the main branch here\n\n# Progress\n- shipped a thing\n", { snapshot: false });

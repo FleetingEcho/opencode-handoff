@@ -18,4 +18,4 @@ Redact any sensitive information, such as API keys, passwords, or personally ide
 
 If the user passed arguments, treat them as a description of what the next session will focus on and tailor the doc accordingly.
 
-> Note: opencode's v1 plugin API doesn't auto-register skills from a plugin directory. This file is a reference for the workflow; it isn't loaded automatically. The reliable interactive surface is the `handoff` tool (status | flush | pin | unpin | distill | reset | on | off). `distill` scans every branch's handoff and returns candidate standing facts for review — nothing is auto-pinned; pin the ones you want.
+> Note: opencode's v1 plugin API doesn't auto-register skills from a plugin directory. This file is a reference for the workflow; it isn't loaded automatically. The reliable interactive surface is the `handoff` tool (status | flush | pin | unpin | distill | clear | on | off). `distill` scans every branch's handoff and returns candidate standing facts for review — nothing is auto-pinned; pin the ones you want.

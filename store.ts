@@ -240,7 +240,7 @@ export interface HandoffEvent {
 	sessionId: string;
 	turn: number;
 	timestamp: string;
-	type: "turn_end" | "pin" | "reset" | "compact" | "snapshot";
+	type: "turn_end" | "pin" | "clear" | "compact" | "snapshot";
 	excerpts?: Array<{ role: "user" | "assistant" | "tool"; text: string; toolName?: string; targetPath?: string }>;
 	changedFiles?: string[];
 	note?: string;
@@ -290,76 +290,11 @@ function defaultMeta(): Meta {
 	};
 }
 
-/**
- * Live status snapshot written by the server plugin and read by the TUI plugin
- * to render a `handoff` status line (syncing / synced / off). The server plugin
- * holds `busy`/`errors`/`lastOutcome` in memory only (no closure sharing across
- * the separate TUI module/process), so it persists them here on every transition
- * plus a 1s heartbeat while a refresh is in flight. The TUI plugin polls this
- * file. Fields are all simple/scalar so the write stays tiny and atomic.
- */
-export interface HandoffState {
-	/** True while a background refresh (side-session LLM call) is in flight. */
-	busy: boolean;
-	/** Consecutive refresh failures since the last success (0 when healthy). */
-	errors: number;
-	/** Outcome of the most recent refresh attempt. "idle" before the first one. */
-	lastOutcome: "idle" | "refreshed" | "skipped" | "failed";
-	/** Human-readable model id used for the last refresh, or null if none yet. */
-	lastModelSource: string | null;
-	/** Bare id of the session's active model (e.g. "claude-sonnet-4"), or null
-	 * before the first turn. This is what the status line shows — unlike
-	 * `lastModelSource` it is known immediately, without waiting for a fold. */
-	model: string | null;
-	/** True when enough un-folded work has accumulated to warrant a refresh.
-	 * Derived server-side (the thresholds live there) so the status line can
-	 * show a backlog as "syncing" rather than hiding it under "synced". */
-	backlog: boolean;
-	/** Git branch this state is scoped to (matches meta.branch). */
-	branch: string;
-	/** Whether collection/refresh/injection are enabled (matches meta.enabled). */
-	enabled: boolean;
-	/** Pending chars/turns since the last refresh (the hybrid trigger counters). */
-	pendingChars: number;
-	turnsSinceRefresh: number;
-	/** ISO timestamp of the last write — lets the TUI detect a stale `busy`. */
-	updatedAt: string;
-}
-
-/** Default state for a fresh store (matches a plugin that just adopted a branch). */
-function defaultState(branch: string, enabled: boolean): HandoffState {
-	return {
-		busy: false,
-		errors: 0,
-		lastOutcome: "idle",
-		lastModelSource: null,
-		model: null,
-		backlog: false,
-		branch,
-		enabled,
-		pendingChars: 0,
-		turnsSinceRefresh: 0,
-		updatedAt: new Date().toISOString(),
-	};
-}
-
-/** Read the live status file for a store root, or null if absent/unreadable. */
-export function readStateSync(root: string): HandoffState | null {
-	try {
-		const raw = readFileSync(join(root, "state.json"), "utf8");
-		return { ...defaultState("", true), ...(JSON.parse(raw) as Partial<HandoffState>) };
-	} catch {
-		return null;
-	}
-}
-
 export class HandoffStore {
 	readonly root: string;
 	readonly handoffPath: string;
 	readonly eventsPath: string;
 	readonly metaPath: string;
-	/** Path to the live status file read by the TUI status-line plugin. */
-	readonly statePath: string;
 	/** Project-level pinned doc, one level up from the branch dir and therefore
 	 * shared by every branch of this project. */
 	readonly projectDocPath: string;
@@ -384,7 +319,6 @@ export class HandoffStore {
 		this.handoffPath = join(root, "handoff.md");
 		this.eventsPath = join(root, "events.jsonl");
 		this.metaPath = join(root, "meta.json");
-		this.statePath = join(root, "state.json");
 		this.projectDocPath = join(dirname(root), "project.md");
 	}
 
@@ -695,7 +629,7 @@ export class HandoffStore {
 
 	/** Start a fresh handoff for a new task. Pins are untouched — they live in
 	 * project.md and are not this branch's task state. */
-	resetTaskState(): void {
+	clearTaskState(): void {
 		this.snapshot();
 		this.atomicWriteSync(this.handoffPath, HANDOFF_SKELETON);
 	}
@@ -717,19 +651,6 @@ export class HandoffStore {
 		const tmp = `${path}.${process.pid}.tmp`;
 		writeFileSync(tmp, content);
 		renameSync(tmp, path);
-	}
-
-	/** Merge `partial` into the current state.json and write it atomically.
-	 * Called by the server plugin on every refresh transition + a 1s heartbeat
-	 * while busy, so the TUI status-line plugin can render syncing/synced. */
-	writeStateSync(partial: Partial<HandoffState>): void {
-		const prev = readStateSync(this.root) ?? defaultState(this.branch, this.meta.enabled);
-		const next = { ...prev, ...partial, updatedAt: new Date().toISOString() };
-		try {
-			this.atomicWriteSync(this.statePath, JSON.stringify(next, null, 2));
-		} catch {
-			// best-effort — a failed status write must never break the refresh
-		}
 	}
 
 	/** Doc has meaningful content beyond section headings / placeholder pins. */
