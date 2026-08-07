@@ -14,7 +14,7 @@
  */
 
 import { execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,8 +26,9 @@ import {
 	storeHome,
 	pathSlug,
 	branchSlug,
+	listBranchDocs,
 } from "../store";
-import { foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP } from "../summarizer";
+import { foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, parseDistillCandidates } from "../summarizer";
 import { shouldAutoRefresh, CHAR_THRESHOLD, TURN_THRESHOLD } from "../index";
 import { redact } from "../redact";
 
@@ -170,9 +171,14 @@ check("storeHome honors OPENCODE_HANDOFF_DIR", storeHome() === tmpHome);
 const doc = HANDOFF_SECTIONS.map((s) => `# ${s}\n`).join("\n");
 store.writeHandoff(doc, { snapshot: false });
 check("writeHandoff + readHandoff round-trips sections", store.readHandoff().includes("# Current Goal") && store.readHandoff().includes("# Next Steps"));
-const { body, pinned } = store.splitPinned(store.readHandoff());
+check("handoff.md skeleton has no # Pinned (pins live in project.md)", !store.readHandoff().includes("# Pinned"));
+// composeHandoff strips any # Pinned the model emits despite being told not to
+store.writeHandoff("# Current Goal\n- wip\n\n# Pinned\n\n- stray pin\n", { snapshot: false });
+check("composeHandoff strips a stray # Pinned section", !store.readHandoff().includes("# Pinned") && store.readHandoff().includes("# Current Goal"));
+// splitPinned still splits a legacy doc that carries a # Pinned section
+const { body, pinned } = store.splitPinned("# Current Goal\n- old\n\n# Pinned\n\n- legacy\n");
 check("splitPinned body excludes Pinned", !body.includes("# Pinned"));
-check("splitPinned pinned present", pinned !== null && pinned.includes("# Pinned"));
+check("splitPinned pinned present (legacy doc)", pinned !== null && pinned.includes("# Pinned"));
 check("hasRealContent skeleton-only -> false", HandoffStore.hasRealContent(HANDOFF_SECTIONS.map((s) => `# ${s}\n`).join("\n")) === false);
 check("hasRealContent with body -> true", HandoffStore.hasRealContent("# Current Goal\n- did real work here\n\n# Pinned\n\n- a pin") === true);
 
@@ -192,6 +198,117 @@ eq("KEY= val", redact("MY_API_KEY=supersecretvalue123"), "MY_API_KEY=[REDACTED]"
 eq("password= val", redact("password=hunter2hunter2"), "password=[REDACTED]");
 eq("private key block", redact("-----BEGIN RSA PRIVATE KEY-----\nMIIB...\n-----END RSA PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY]");
 eq("plaintext untouched", redact("just normal text with no secrets"), "just normal text with no secrets");
+
+// ---------------------------------------------------------------------------
+console.log("\nparseDistillCandidates (pure distill candidate parser):");
+{
+	const reply = [
+		"- Tests run with `bun test` from the repo root",
+		"- never edit src/generated/ — it is generated",
+		"- deploy via ./ops/deploy.sh; never use make release",
+		"- x",
+		"not a bullet",
+		"- " + "z".repeat(250),
+		"- Tests run with `bun test` from the repo root",
+	].join("\n");
+	const existing = ["never edit src/generated/ — it is generated"];
+	const cands = parseDistillCandidates(reply, existing);
+	check("parse keeps the bun-test pin", cands.includes("Tests run with `bun test` from the repo root"));
+	check("parse dedups against existing pins", !cands.some((c) => c.includes("generated")));
+	check("parse dedups against itself (bun test once)", cands.filter((c) => c.includes("bun test")).length === 1);
+	check("parse keeps the deploy pin", cands.some((c) => c.includes("ops/deploy.sh")));
+	check("parse drops non-bullets", !cands.some((c) => c === "not a bullet"));
+	check("parse drops short strays (<12 chars)", !cands.some((c) => c === "x"));
+	check("parse caps an over-long item at 200 chars", cands.some((c) => c.length === 200 && c.startsWith("z")));
+	check("parse never exceeds the candidate cap", cands.length <= 12);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\nproject.md two-tier pins + distill branch scan:");
+{
+	const tmpHome2 = mkdtempSync(join(tmpdir(), "opencode-handoff-test2-"));
+	const prevDir2 = process.env.OPENCODE_HANDOFF_DIR;
+	process.env.OPENCODE_HANDOFF_DIR = tmpHome2;
+	const cwd2 = "/tmp/fake-project-2";
+
+	// Fresh store: handoff.md skeleton has no # Pinned; project.md is seeded with the placeholder.
+	const sMain = HandoffStore.forCwdAndBranch(cwd2, "main");
+	sMain.initSync();
+	check("fresh handoff.md has no # Pinned", !sMain.readHandoff().includes("# Pinned"));
+	check("fresh project.md exists with placeholder", sMain.readProjectDoc().includes("# Pinned") && sMain.pinnedNotes().length === 0);
+
+	// appendPinned writes to project.md and dedups (re-pinning is a no-op).
+	check("appendPinned returns true", sMain.appendPinned("deploys go through ops/deploy.sh, never make release") === true);
+	check("appendPinned identical dedup -> false", sMain.appendPinned("deploys go through ops/deploy.sh, never make release") === false);
+	check("appendPinned case-insensitive dedup -> false", sMain.appendPinned("Deploys go through ops/deploy.sh, never make release") === false);
+	check("appendPinned blank -> false", sMain.appendPinned("   ") === false);
+	eq("pinnedNotes lists one pin", sMain.pinnedNotes().length, 1);
+	check("pinnedNotes excludes the placeholder", !sMain.pinnedNotes().some((n) => n.includes("pinned notes")));
+
+	// removePinned by substring; an ambiguous match removes nothing.
+	const r1 = sMain.removePinned("deploy");
+	check("removePinned exact-ish removes one", r1.removed !== null && r1.removed.includes("deploy"));
+	eq("removePinned leaves no pins", sMain.pinnedNotes().length, 0);
+	sMain.appendPinned("never edit src/generated/");
+	sMain.appendPinned("never edit src/legacy/");
+	const r2 = sMain.removePinned("never edit");
+	check("ambiguous removePinned removes nothing", r2.removed === null && r2.candidates.length === 2);
+	eq("ambiguous left both pins", sMain.pinnedNotes().length, 2);
+	const r3 = sMain.removePinned("generated");
+	check("removePinned disambiguated removes one", r3.removed !== null && r3.removed.includes("generated"));
+	eq("removePinned leaves one pin", sMain.pinnedNotes().length, 1);
+
+	// resetTaskState: handoff.md -> skeleton, project.md pins untouched.
+	sMain.writeHandoff("# Current Goal\n- wip on main\n\n# Progress\n- doing things here\n", { snapshot: false });
+	sMain.resetTaskState();
+	check("resetTaskState resets handoff.md to skeleton (no real content)", !HandoffStore.hasRealContent(sMain.readHandoff()));
+	check("resetTaskState keeps project.md pins", sMain.pinnedNotes().length === 1 && sMain.pinnedNotes().some((n) => n.includes("legacy")));
+
+	// listBranchDocs: real content on main + a second branch; an empty branch is skipped.
+	sMain.writeHandoff("# Current Goal\n- real work on the main branch here\n\n# Progress\n- shipped a thing\n", { snapshot: false });
+	const sFeat = HandoffStore.forCwdAndBranch(cwd2, "feature-x");
+	sFeat.initSync();
+	sFeat.writeHandoff("# Current Goal\n- build feature x\n\n# Progress\n- scaffolding done\n", { snapshot: false });
+	const sEmpty = HandoffStore.forCwdAndBranch(cwd2, "empty-branch");
+	sEmpty.initSync(); // skeleton only, no real content
+	const docs = listBranchDocs(cwd2);
+	const branches = docs.map((d) => d.branch);
+	check("listBranchDocs finds branches with content", docs.length === 2);
+	check("listBranchDocs includes main", branches.includes("main"));
+	check("listBranchDocs includes feature-x", branches.includes("feature-x"));
+	check("listBranchDocs skips the empty skeleton branch", !branches.includes("empty-branch"));
+	// A fresh branch inherits the project.md pins (the point of the two-tier model).
+	check("new branch inherits project.md pins", sFeat.pinnedNotes().length === 1 && sFeat.pinnedNotes().some((n) => n.includes("legacy")));
+	// Two branch stores share one project.md (one level up from their branch dirs).
+	check("two branches share one project.md", sMain.projectDocPath === sFeat.projectDocPath);
+
+	process.env.OPENCODE_HANDOFF_DIR = prevDir2;
+	rmSync(tmpHome2, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+console.log("\nmigratePinnedToProject (legacy branch-local pins -> project.md):");
+{
+	const tmpHome3 = mkdtempSync(join(tmpdir(), "opencode-handoff-migrate-"));
+	const prevDir3 = process.env.OPENCODE_HANDOFF_DIR;
+	process.env.OPENCODE_HANDOFF_DIR = tmpHome3;
+	const migCwd = "/tmp/mig-project";
+	const migRoot = HandoffStore.forCwdAndBranch(migCwd, "main").root;
+	mkdirSync(migRoot, { recursive: true });
+	// Pre-seed a LEGACY handoff.md whose # Pinned section holds branch-local pins.
+	writeFileSync(join(migRoot, "handoff.md"), "# Current Goal\n- old task\n\n# Pinned\n\n- legacy pin one\n- legacy pin two\n");
+	const migStore = HandoffStore.forCwdAndBranch(migCwd, "main");
+	migStore.initSync(); // runs migratePinnedToProject
+	eq("migrate lifts both legacy pins to project.md", migStore.pinnedNotes().length, 2);
+	check("migrate strips # Pinned from handoff.md", !migStore.readHandoff().includes("# Pinned"));
+	check("migrated pins include legacy pin one", migStore.pinnedNotes().some((n) => n.includes("legacy pin one")));
+	check("handoff body survives the migrate", migStore.readHandoff().includes("# Current Goal") && migStore.readHandoff().includes("old task"));
+	// Re-running initSync is idempotent (pins already in project.md; none left in handoff.md).
+	migStore.initSync();
+	eq("migrate is idempotent", migStore.pinnedNotes().length, 2);
+	process.env.OPENCODE_HANDOFF_DIR = prevDir3;
+	rmSync(tmpHome3, { recursive: true, force: true });
+}
 
 // ---------------------------------------------------------------------------
 console.log(`\n${failures === 0 ? "ALL PASS" : `${failures} FAILURE(S)`}`);

@@ -1,8 +1,8 @@
 {
   "name": "opencode-handoff",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
-  "description": "Self-maintaining handoff.md per working directory + git branch for opencode, stored under ~/.agent/agent-handoff (shared with pi-handoff). Hybrid char/turn auto-refresh trigger; fold budget capped via the chat.params hook; live status line in the app footer.",
+  "description": "Self-maintaining handoff.md per project + git branch for opencode, with shared project.md standing rules (pins) inherited by every branch. Stored under ~/.agent/agent-handoff (shared with pi-handoff). Hybrid char/turn auto-refresh trigger; cross-branch distill of candidate pins; fold budget capped via the chat.params hook; live status line in the app footer.",
   "license": "MIT",
   "keywords": ["opencode", "opencode-plugin", "handoff", "memory", "agent"],
   "exports": {

@@ -20,9 +20,16 @@
  * Recall: every LLM call gets the current document appended to the system
  * prompt via the `experimental.chat.system.transform` hook (never persisted).
  *
+ * Pins are project-scoped: they live in project.md one level above the branch
+ * dir, shared by every branch (and by other agents sharing this store, e.g.
+ * pi-handoff), so a brand-new branch inherits them instead of starting blank.
+ *
  * Interactive control: opencode plugin-registered slash commands aren't
  * reliably surfaced, so control is exposed as a `handoff` TOOL the agent
- * calls on request (status | flush | pin | reset | on | off).
+ * calls on request (status | flush | pin | unpin | distill | reset | on | off).
+ * `distill` scans every branch's handoff and returns candidate standing facts
+ * for review — opencode has no interactive yes/no confirm, so nothing is
+ * auto-pinned; the user pins the ones they want with action=pin.
  *
  * Env: OPENCODE_HANDOFF_MODEL=provider/model-id  OPENCODE_HANDOFF_THRESHOLD_CHARS=8000
  *      OPENCODE_HANDOFF_THRESHOLD_TURNS=3 (0 disables the turn backstop)
@@ -36,8 +43,8 @@ import { tool, type Plugin, type PluginInput, type PluginOptions, type Hooks } f
 import type { Event, Message, OpencodeClient } from "@opencode-ai/sdk";
 import { Collector } from "./collector";
 import { Injector } from "./injector";
-import { HandoffStore } from "./store";
-import { runRefresh, foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, type ModelRef } from "./summarizer";
+import { HandoffStore, listBranchDocs, migrateProjectKey } from "./store";
+import { runRefresh, runDistill, foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, type ModelRef } from "./summarizer";
 
 /** Character ceiling: force an early refresh once this many new chars accumulate,
  * even before the turn backstop fires — a safety valve for heavy/monster turns. */
@@ -86,19 +93,57 @@ function detectBranch(cwd: string): string {
 	const run = (args: string) =>
 		execSync(args, { cwd, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 2000 }).trim();
 	try {
-		const out = run("git rev-parse --abbrev-ref HEAD");
-		if (!out || out === "HEAD") {
-			try {
-				const sha = run("git rev-parse --short HEAD");
-				return sha ? `detached-${sha}` : "default";
-			} catch {
-				return "default";
-			}
+		// symbolic-ref exits non-zero on a detached HEAD — that is the normal
+		// case, not an error, so it gets its own try. Using the FULL symbolic ref
+		// (refs/heads/<name>) is deterministic where the short name can flip on
+		// tag/branch name ambiguity, so we strip the prefix ourselves.
+		let ref = "";
+		try {
+			ref = run("git symbolic-ref -q HEAD");
+		} catch {
+			// detached
 		}
-		return out;
+		if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length);
+		if (ref) return ref.replace(/^refs\//g, ""); // exotic ref (notes, worktree...) — still deterministic
+		// detached HEAD
+		try {
+			const sha = run("git rev-parse --short HEAD");
+			return sha ? `detached-${sha}` : "default";
+		} catch {
+			return "default";
+		}
 	} catch {
 		return "default";
 	}
+}
+
+/** cwd -> project root cache: repo membership of a directory doesn't change mid-session. */
+const projectRootCache = new Map<string, string>();
+
+/**
+ * The identity of "the project": the git repo/worktree top-level when `cwd`
+ * is inside one, else `cwd` itself. Opening the agent from a SUBDIRECTORY of
+ * the repo must not mint a second project with its own handoffs and pins —
+ * the repo is the project, wherever inside it you stood when you launched.
+ * Cached per cwd; a `git init` mid-session is picked up on the next session.
+ */
+function resolveProjectRoot(cwd: string): string {
+	const hit = projectRootCache.get(cwd);
+	if (hit) return hit;
+	let root = cwd;
+	try {
+		const top = execSync("git rev-parse --show-toplevel", {
+			cwd,
+			stdio: ["ignore", "pipe", "ignore"],
+			encoding: "utf8",
+			timeout: 2000,
+		}).trim();
+		if (top) root = top;
+	} catch {
+		// not a repo — the working directory itself is the project
+	}
+	projectRootCache.set(cwd, root);
+	return root;
 }
 
 /** Flatten a Part array to its text parts (TextPart only). */
@@ -168,7 +213,11 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 
 	/** Create + init the store for (directory, branch), wire collector/injector, recompute pending. */
 	function adoptStore(branch: string): HandoffStore {
-		const s = HandoffStore.forCwdAndBranch(directory, branch);
+		const projectRoot = resolveProjectRoot(directory);
+		// One-time: a pre-repo-key store opened from this directory carries
+		// forward to the repo-root container rather than starting blank next to it.
+		migrateProjectKey(directory, projectRoot);
+		const s = HandoffStore.forCwdAndBranch(projectRoot, branch);
 		s.initSync();
 		store = s;
 		currentBranch = branch;
@@ -293,7 +342,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 
 	function resetHandoff(): void {
 		store.appendEvent({ sessionId: store.meta.sessionId, turn: -1, type: "reset" });
-		store.resetKeepingPinned();
+		store.resetTaskState(); // pins live in project.md and are not this branch's task state
 		store.markRefreshed(store.meta.nextSeq - 1); // pre-reset events are not re-merged
 		store.saveMetaSync();
 	}
@@ -452,17 +501,20 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	hooks.tool = {
 		handoff: tool({
 			description:
-				"Manage the project handoff document — the auto-maintained summary of prior work, decisions, and the current task for this working directory (stored outside the repo at ~/.agent/agent-handoff/). " +
-				"Actions: 'status' (show stats + store path), 'flush' (force a handoff.md refresh now), 'pin' (add a durable note the summarizer never rewrites — requires 'note'), 'reset' (start a fresh handoff for a new task, keeps Pinned), 'on' / 'off' (toggle collection, refresh, and injection). " +
+				"Inspect and curate this project's persistent memory — the auto-maintained handoff.md (per branch) plus project.md standing rules shared by every branch and by other agents sharing this store (e.g. pi-handoff). " +
+				"Actions: 'status' (stats, store path, current pins), 'flush' (force a handoff.md refresh now — costs one background model call; rarely needed, e.g. before a risky operation), 'pin' (record a standing project rule — requires 'note'; applies on every branch; re-pinning is a no-op), 'unpin' (remove one — 'note' is a substring match; an ambiguous match removes nothing and lists the candidates), 'distill' (scan every branch's handoff and extract candidate standing facts — returns them for review; nothing is auto-pinned, so pin the ones you want with action=pin), 'reset' (start a fresh handoff for a new task — pins are unaffected), 'on' / 'off' (toggle collection, refresh, and injection). " +
+				"WHEN TO PIN, on your own initiative: you are encouraged to pin without being asked when you learn something GENERAL about this project — true on every branch, still true after the current task, and costly to rediscover. Good pins: the actual command to run tests or the dev server when it is not obvious; where a shared library/component lives; deploy and release rules; hard prohibitions ('never edit src/generated/'); a stated user preference about how to work in this repo. " +
+				"Do NOT pin: anything about the current task or its progress (the handoff records that automatically), anything specific to one branch, one-off decisions, transient state, anything already stated in AGENTS.md/CLAUDE.md/README (it is already in your context), or secrets. " +
+				"Pins are permanent, apply to every branch, and are never rewritten by the summarizer — so prefer one durable sentence over a running commentary, and when in doubt, do not pin. " +
 				"Auto-collection, auto-refresh, and auto-injection run regardless of this tool.",
 			args: {
 				action: tool.schema
-					.enum(["status", "flush", "pin", "reset", "on", "off"])
+					.enum(["status", "flush", "pin", "unpin", "distill", "reset", "on", "off"])
 					.describe("What to do with the handoff document."),
 				note: tool.schema
 					.string()
 					.optional()
-					.describe("Required for action=pin: the durable note text to append to the Pinned section."),
+					.describe("For action=pin: the standing project rule to record (applies on every branch). For action=unpin: a substring identifying which pin to remove."),
 			},
 			async execute(args, _ctx) {
 				switch (args.action) {
@@ -475,6 +527,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 						} catch {
 							// ignore
 						}
+						const pins = store.pinnedNotes();
 						return [
 							`opencode-handoff — store: ${store.root}`,
 							`  branch: ${currentBranch}`,
@@ -482,19 +535,55 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 							`  enabled: ${m.enabled}   queue: ${busy ? "running" : "idle"}`,
 							`  events: ${m.nextSeq - 1} · pending ${kb(store.pendingChars)} · ${store.turnsSinceRefresh} turns (fold ≥${TURN_THRESHOLD} turns or ≥${kb(CHAR_THRESHOLD)} chars)`,
 							`  handoff.md: ${kb(size)} (refreshed at seq ${m.lastRefreshedSeq})`,
+							`  pinned: ${pins.length} project-level note(s) in ${store.projectDocPath}`,
+							...pins.map((n) => `    ${n}`),
 							`  summarizer: ${m.summarizerUsage.calls} calls, ${m.summarizerUsage.totalTokens} tokens${lastModelSource ? `, last via ${lastModelSource}` : ""}${lastFoldBudget != null ? `, fold budget ${lastFoldBudget} tokens` : ""}`,
 						].join("\n");
 					}
 					case "flush":
 						return `opencode-handoff: ${await flushNow()}`;
-					case "pin":
+					case "pin": {
 						if (!args.note) return "opencode-handoff: action=pin requires a 'note'";
-						store.appendPinned(args.note);
+						if (!store.appendPinned(args.note))
+							return `opencode-handoff: already pinned — no change. Current pins:\n${store.pinnedNotes().join("\n") || "(none)"}`;
 						store.appendEvent({ sessionId: store.meta.sessionId, turn: -1, type: "pin", note: args.note });
-						return "opencode-handoff: pinned (summarizer will preserve it)";
+						return `Pinned to ${store.projectDocPath} — applies on every branch of this project and is visible to other agents sharing this store. It appears in context from the next request on.`;
+					}
+					case "unpin": {
+						if (!args.note) return "opencode-handoff: action=unpin requires a 'note' (a substring of the pin to remove)";
+						const { removed, candidates } = store.removePinned(args.note);
+						if (removed) return `Unpinned ${removed}`;
+						if (candidates.length > 1)
+							return `"${args.note}" matches ${candidates.length} pins — nothing removed (ambiguous matches never delete). Be more specific:\n${candidates.join("\n")}`;
+						return `No pin matches "${args.note}". Current pins:\n${store.pinnedNotes().join("\n") || "(none)"}`;
+					}
+					case "distill": {
+						// Don't race a background refresh: let any in-flight fold finish first
+						// (distill runs during the turn, before the next session.idle, so no
+						// new refresh can start under it). Distill only READS branch docs +
+						// makes one side-session LLM call; it writes nothing — the user pins
+						// via action=pin.
+						if (inFlight) await inFlight.catch(() => {});
+						const docs = listBranchDocs(resolveProjectRoot(directory));
+						if (docs.length === 0) return "opencode-handoff: no branch handoffs with content yet — nothing to distill";
+						const pins = store.pinnedNotes();
+						let res;
+						try {
+							res = await runDistill(docs, pins, client, lastModel, directory, REFRESH_TIMEOUT_MS, undefined, sideSessionIds);
+						} catch (e) {
+							return `opencode-handoff distill failed: ${e instanceof Error ? e.message : e}`;
+						}
+						if (res.candidates.length === 0)
+							return `opencode-handoff: ${docs.length} branch handoff(s) scanned via ${res.modelSource} — no standing facts beyond the ${pins.length} existing pin(s)`;
+						return [
+							`opencode-handoff distill — ${res.candidates.length} candidate standing fact(s) from ${docs.length} branch handoff(s) via ${res.modelSource}.`,
+							`Nothing is auto-pinned. Review the list and pin the ones you want with action=pin (I can do this for you — tell me which numbers):`,
+							...res.candidates.map((c, i) => `${i + 1}. ${c}`),
+						].join("\n");
+					}
 					case "reset":
 						resetHandoff();
-						return "opencode-handoff: reset. Fresh handoff.md ready for the next task.";
+						return "opencode-handoff: reset. Fresh handoff.md ready for the next task (pins are unaffected).";
 					case "on":
 						store.meta.enabled = true;
 						store.saveMetaSync();
