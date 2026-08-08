@@ -14,7 +14,7 @@
  */
 
 import { execSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,7 @@ import {
 	branchSlug,
 	listBranchDocs,
 } from "../store";
-import { foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, parseDistillCandidates } from "../summarizer";
+import { foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP } from "../summarizer";
 import { shouldAutoRefresh, CHAR_THRESHOLD, TURN_THRESHOLD } from "../index";
 import { redact } from "../redact";
 
@@ -200,31 +200,7 @@ eq("private key block", redact("-----BEGIN RSA PRIVATE KEY-----\nMIIB...\n-----E
 eq("plaintext untouched", redact("just normal text with no secrets"), "just normal text with no secrets");
 
 // ---------------------------------------------------------------------------
-console.log("\nparseDistillCandidates (pure distill candidate parser):");
-{
-	const reply = [
-		"- Tests run with `bun test` from the repo root",
-		"- never edit src/generated/ — it is generated",
-		"- deploy via ./ops/deploy.sh; never use make release",
-		"- x",
-		"not a bullet",
-		"- " + "z".repeat(250),
-		"- Tests run with `bun test` from the repo root",
-	].join("\n");
-	const existing = ["never edit src/generated/ — it is generated"];
-	const cands = parseDistillCandidates(reply, existing);
-	check("parse keeps the bun-test pin", cands.includes("Tests run with `bun test` from the repo root"));
-	check("parse dedups against existing pins", !cands.some((c) => c.includes("generated")));
-	check("parse dedups against itself (bun test once)", cands.filter((c) => c.includes("bun test")).length === 1);
-	check("parse keeps the deploy pin", cands.some((c) => c.includes("ops/deploy.sh")));
-	check("parse drops non-bullets", !cands.some((c) => c === "not a bullet"));
-	check("parse drops short strays (<12 chars)", !cands.some((c) => c === "x"));
-	check("parse caps an over-long item at 200 chars", cands.some((c) => c.length === 200 && c.startsWith("z")));
-	check("parse never exceeds the candidate cap", cands.length <= 12);
-}
-
-// ---------------------------------------------------------------------------
-console.log("\nproject.md two-tier pins + distill branch scan:");
+console.log("\nproject.md shared knowledge + branch scan:");
 {
 	const tmpHome2 = mkdtempSync(join(tmpdir(), "opencode-handoff-test2-"));
 	const prevDir2 = process.env.OPENCODE_HANDOFF_DIR;
@@ -308,6 +284,31 @@ console.log("\nmigratePinnedToProject (legacy branch-local pins -> project.md):"
 	eq("migrate is idempotent", migStore.pinnedNotes().length, 2);
 	process.env.OPENCODE_HANDOFF_DIR = prevDir3;
 	rmSync(tmpHome3, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+console.log("\nstorage caps:");
+{
+	const capHome = mkdtempSync(join(tmpdir(), "opencode-handoff-caps-"));
+	const previous = process.env.OPENCODE_HANDOFF_DIR;
+	process.env.OPENCODE_HANDOFF_DIR = capHome;
+	const capped = HandoffStore.forCwdAndBranch("/tmp/cap-project", "main");
+	capped.initSync();
+	for (let i = 0; i < 1_100; i++)
+		capped.appendEvent({ sessionId: "cap", turn: i, type: "turn_end", excerpts: [{ role: "user", text: `event ${i}` }] });
+	const eventLines = readFileSync(capped.eventsPath, "utf8").trim().split("\n").length;
+	check("events.jsonl stays within 1,000 lines", eventLines <= 1_000, `got ${eventLines}`);
+	check("events.jsonl stays within 4 MB", statSync(capped.eventsPath).size <= 4 * 1024 * 1024);
+
+	const candidates: any[] = [];
+	for (let i = 0; i < 250; i++) candidates.push({ id: `p${i}`, section: "Conventions", statement: `pending statement ${i}`, evidence: "test", branches: ["main"], createdAt: new Date(i).toISOString(), status: "suggested", action: "add" });
+	for (let i = 0; i < 600; i++) candidates.push({ id: `r${i}`, section: "Conventions", statement: `reviewed statement ${i}`, evidence: "test", branches: ["main"], createdAt: new Date(i).toISOString(), status: "accepted", action: "add" });
+	capped.saveProjectCandidates(candidates);
+	const kept = capped.readProjectCandidates();
+	eq("candidate queue keeps at most 200 pending", kept.filter((c) => c.status === "suggested").length, 200);
+	eq("candidate history keeps at most 500 reviewed", kept.filter((c) => c.status !== "suggested").length, 500);
+	process.env.OPENCODE_HANDOFF_DIR = previous;
+	rmSync(capHome, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------

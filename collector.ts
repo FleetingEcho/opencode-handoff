@@ -23,6 +23,8 @@ const USER_EXCERPT_MAX = 2_000;
 const ASSISTANT_EXCERPT_MAX = 2_000;
 const TOOL_EXCERPT_MAX = 500;
 const TOOL_ARGS_DIGEST_MAX = 160;
+const TURN_EXCERPTS_MAX = 12_000;
+const CHANGED_FILES_MAX = 200;
 
 type Excerpt = NonNullable<HandoffEvent["excerpts"]>[number];
 
@@ -98,14 +100,31 @@ export class Collector {
 		for (const t of this.assistantTexts.splice(0)) excerpts.push({ role: "assistant", text: t });
 		for (const te of this.toolExcerpts.splice(0)) excerpts.push(te);
 
-		const changedFiles = [...this.turnChangedFiles];
+		let keptChars = 0;
+		const bounded: Excerpt[] = [];
+		for (const excerpt of excerpts) {
+			const remaining = TURN_EXCERPTS_MAX - keptChars;
+			if (remaining <= 0) break;
+			const marker = "… [turn excerpt capped]";
+			const text = excerpt.text.length <= remaining
+				? excerpt.text
+				: remaining > marker.length
+					? excerpt.text.slice(0, remaining - marker.length) + marker
+					: excerpt.text.slice(0, remaining);
+			bounded.push({ ...excerpt, text });
+			keptChars += text.length;
+		}
+		if (bounded.length < excerpts.length)
+			bounded.push({ role: "tool", toolName: "opencode-handoff", text: `[${excerpts.length - bounded.length} additional excerpts omitted from this turn]` });
+
+		const changedFiles = [...this.turnChangedFiles].slice(0, CHANGED_FILES_MAX);
 		this.turnChangedFiles.clear();
 
 		return this.store.appendEvent({
 			sessionId: this.store.meta.sessionId,
 			turn,
 			type: "turn_end",
-			excerpts,
+			excerpts: bounded,
 			changedFiles,
 		});
 	}

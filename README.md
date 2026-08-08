@@ -1,191 +1,171 @@
 # opencode-handoff
 
-Every project you use [opencode](https://opencode.ai) in — and each git branch it has — gets a `handoff.md` that keeps itself up to date.
+Persistent working memory for [OpenCode](https://opencode.ai): one automatically maintained handoff per git branch, plus shared project knowledge available on every branch.
 
-You never write it. As you work, the plugin records what happened and periodically asks a model to fold that into a short document: what the goal is, what's done, what was decided, which files matter, what's next. On your next session it's appended to the system prompt automatically — so a new session (or a different agent) starts already knowing where you left off.
-
-No "let me catch you up." No re-explaining the task. No `handoff.md` cluttering your repo.
-
+The extension records recent turns, periodically folds them into concise Markdown, and injects the result into future sessions. Nothing is written into your repository.
 
 ## Install
 
-opencode loads plugins listed in `opencode.json`. Add the git source and restart:
+Add the plugin to `~/.config/opencode/opencode.json` (or a project's `opencode.json`) and restart OpenCode:
 
 ```jsonc
-// ~/.config/opencode/opencode.json  (or ./opencode.json in a project)
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "git@github.com:FleetingEcho/opencode-handoff.git"
-  ]
+  "plugin": ["git@github.com:FleetingEcho/opencode-handoff.git"]
 }
 ```
 
-opencode clones it on startup (into `~/.cache/opencode/packages/<spec>/node_modules/opencode-handoff/`) and runs TypeScript directly via bun — no build step. `@opencode-ai/plugin` is the sole runtime dependency: it's the only value import (`tool`), and the clone lives under `~/.cache/…` where it can't reach `@opencode-ai/*` under `~/.config/opencode/node_modules/`, so it must be installed into the clone's own `node_modules/`. `@opencode-ai/sdk` is a **devDependency** (type-only `import type`) — it's never installed into a consumer's clone and isn't needed at runtime. The `handoff` tool is available after the restart.
+## How memory is organized
 
-### opencode 1.18.x: v1 plugin export format
+opencode-handoff keeps three kinds of memory with different lifetimes:
 
-opencode 1.18.x loads plugins via `readV1Plugin(…, "detect")`, which expects the default export to be a `PluginModule` object `{ id, server }`. A bare `export default plugin` (the v0 form) falls through to the legacy loader, which iterates **every** named export and throws `"Plugin export is not a function"` on the first non-function export (here: `CHAR_THRESHOLD` / `TURN_THRESHOLD` are numbers) — and the error is swallowed silently, so the plugin just never loads. This plugin therefore exports `{ id: "opencode-handoff", server: plugin }` (with the named exports kept for the test suite).
+| Memory | Scope | Purpose |
+|---|---|---|
+| `handoff.md` | Current branch | Goal, progress, decisions, active files, and next steps |
+| Project knowledge | Every branch | Reviewed architecture, conventions, workflows, reusable decisions, and pitfalls |
+| Pinned rules | Every branch | Hard rules and explicit preferences that automated summaries must never rewrite |
 
-## Using it
+Each git branch has an independent `handoff.md`. Switching branches switches handoffs automatically. Project knowledge and pins live in `project.md` and are injected on every branch. Outside a git repository, the directory uses one `default` branch.
 
-### Just work
+## Everyday use
 
-Open opencode in a project and do whatever you were going to do. A background refresh folds recent turns into the document once enough accumulates — every **3 turns** or roughly **8000 characters** of new conversation, whichever comes first (the char ceiling is a safety valve that fires early on heavy turns). It runs on your active model, never blocks you, and never interrupts.
+Normally, just work. A background refresh runs roughly every three turns, sooner when a large amount of material accumulates, and before context compaction. Buffered events are durable, so quitting does not need to wait for a model call.
 
-### The `handoff` tool
+OpenCode exposes plugin control through the agent-facing `handoff` tool rather than plugin slash commands. Ask naturally—for example, “show handoff status”, “refresh the handoff now”, or “start a fresh handoff”—and the agent invokes the corresponding action.
 
-opencode has no plugin slash command in 1.18.x, so these are written as requests — ask the agent and it invokes the `handoff` tool with that action.
+On the next session, start with “keep going” or “what’s left?”; the previous branch handoff is already in context.
 
-| Request | What it does |
-|---|---|
-| `/handoff clear` | Fresh document for a new task. Pins are untouched (project-level); old version snapshotted into events.jsonl first |
-| `/handoff status` | Store path, branch, event count, doc size, cursors, token usage, current pins |
-| `/handoff flush` | Refresh handoff.md right now instead of waiting for the threshold |
-| `/handoff pin <note>` | Record a standing project rule — never rewritten, applies on every branch. Re-pinning is a no-op |
-| `/handoff unpin <substr>` | Remove a pin by substring. An ambiguous match removes nothing and lists the candidates |
-| `/handoff distill` | Scan every branch's handoff and extract candidate standing facts — numbered list for review; nothing auto-pinned, so follow up with "pin 1, 3" |
-| `/handoff on` / `/handoff off` | Toggle collection, refresh, and injection |
+## Shared project knowledge
 
-Auto-collection, auto-refresh, and auto-injection run regardless of the tool.
+Ask the agent to “refresh project knowledge”, then “review project suggestions”. The tool uses `project_refresh` and `project`; `project` defaults to review, matching pi-handoff's `/pi-handoff project` behavior.
 
-**Pinning policy.** Pin only what is true on every branch, still true after the current task, and costly to rediscover — the actual test/build command when it isn't obvious, where a shared component lives, deploy rules, hard prohibitions, stated preferences. Never pin task progress (the handoff records that), branch-specific state, anything already in `AGENTS.md`/`README`, or secrets. Pins are permanent, so prefer one durable sentence, and when in doubt, do not pin.
+Refresh only calls the model after a branch handoff changes. Changed branches are scanned in bounded batches; each successful batch is checkpointed. Deleted/archived branch stores are skipped by default; request `all=true` when you deliberately want to mine them too. Review shows the exact change, evidence, source branches, and stable candidate ID before anything is applied.
 
-**`distill` is review-only.** opencode's plugin API has no interactive yes/no confirm, so `distill` returns the candidate facts as a numbered list and pins **nothing** automatically — tell the agent which numbers to pin (or pin them yourself) and it calls `pin` for each. Nothing lands in `project.md` without your explicit yes.
+The actions `project_add` and `project_forget` manage knowledge directly. `project_accept` and `project_reject` accept a displayed number, ID prefix, or unique statement substring.
 
-Forgot to pin while the knowledge was fresh? `distill` re-reads **every branch's handoff** of this project and drafts candidate standing facts for you to approve. Ask the agent, e.g.:
+Direct additions default to `Conventions`. Available sections are:
 
-> distill every branch's handoff into candidate pins
+- `Project Overview`
+- `Architecture`
+- `Conventions`
+- `Workflows`
+- `Decisions and Rationale`
+- `Known Pitfalls`
 
-It returns a numbered list like `1. Tests run with bun test from the repo root`. Pick the ones worth keeping:
+The agent-facing `handoff` tool can queue ordinary project knowledge with `project_propose`. Proposals still require user review.
 
-> pin 1, 3, and 5
+## Pinned rules
 
-The agent calls `pin` for each. Skip a candidate by simply not naming it. `distill` scans only branches whose handoff has real content (skeletons are skipped), so it pays off most once you've done work on a couple of branches. If it errors with "no model yet", send any message first so a model is known, then retry.
+Pins are the protected tier. Use them for hard constraints that should never be rephrased or removed automatically:
 
-### Read or edit it yourself
+Ask the agent to pin or unpin a rule; it uses the `pin` and `unpin` actions.
 
-It's plain Markdown on your disk. Ask the agent for the store path (or run the `handoff` tool with `status`), then edit `handoff.md` directly:
+Do not pin current task progress, branch-specific state, duplicated documentation, or secrets. Those either belong in the branch handoff or should not be stored.
 
-```bash
-$EDITOR ~/.agent/agent-handoff/-home-zteng-work-Tools-Test/main/handoff.md
-```
+## Tool actions
 
-Corrections you make are respected by the next refresh, which merges into whatever is on disk. Pin anything that must stick — pins live in `project.md` (one level up, shared by every branch), not in `handoff.md`.
+You normally do not need to write tool-call JSON. Tell the agent what you want in plain language:
 
-## What the document looks like
+| Action | Purpose | What to say |
+|---|---|---|
+| `status` | Inspect the current store, branch, queue, and suggestions | “Show handoff status.” |
+| `flush` | Refresh the current branch handoff immediately | “Refresh the current branch handoff now.” |
+| `clear` | Start a fresh branch handoff while keeping project knowledge and pins | “Start a fresh handoff.” |
+| `on`, `off` | Enable or disable collection, refresh, and injection | “Turn handoff on.” / “Turn handoff off.” |
+| `project` | Review pending suggestions; performs no automatic acceptance | “Review pending project suggestions.” |
+| `project_refresh` | Extract changed active branches; optional `all=true` includes archived stores | “Refresh project knowledge from changed branches.” |
+| `project_propose` | Queue durable knowledge discovered during current work; accepts `note` and optional `section` | “Propose ‘Events are durable pending-work records’ under Architecture.” |
+| `project_accept`, `project_reject` | Resolve a suggestion by number, ID prefix, or unique text | “Accept project suggestion 2.” / “Reject project suggestion a13f.” |
+| `project_add` | Directly add shared knowledge; accepts `note` and optional `section` | “Add ‘Events are the durable source of pending work’ under Architecture.” |
+| `project_forget` | Remove shared knowledge by a unique substring | “Forget the project knowledge containing ‘legacy build command’.” |
+| `pin` | Add a protected project-wide rule | “Pin ‘Deploys must go through ops/deploy.sh’.” |
+| `unpin` | Remove a protected rule by a unique substring | “Unpin the rule containing ‘ops/deploy.sh’.” |
 
-Seven fixed sections, terse bullets, references to files rather than copies of them:
+`project` is review-only: it lists pending suggestions but never accepts them automatically. After reviewing the displayed evidence and source branches, explicitly use `project_accept` or `project_reject`. Ambiguous selectors and ambiguous `project_forget`/`unpin` matches make no changes.
 
-```markdown
-# Current Goal
-Move the memory store to ~/.agent/agent-handoff and cut the layout to 3 files.
+## Storage
 
-# Progress
-- store.ts rewritten: HandoffStore, path-based slug, snapshots as events
-- typecheck clean; lifecycle + trimming smoke-tested
+All files live outside the project:
 
-# Decisions
-- Directory name = absolute path with `/` → `-`; collisions impossible
-- Old doc versions live in events.jsonl as `snapshot` records, not loose files
-
-# Constraints
-- Never write anything into the user's project directory
-- A pending refresh must never lose its input events
-
-# Open Questions
-- Rename the repo folder + remote from pi-mem?
-
-# Active Files
-- store.ts — persistence, slug, trimming
-- summarizer.ts — the refresh LLM call
-- index.ts — lifecycle wiring and the handoff tool
-
-# Next Steps
-- Commit; then `mv ~/work/Tools/pi-mem ~/work/Tools/pi-handoff`
-```
-
-Standing rules — the old `# Pinned` section — now live in a separate `project.md` one level up, shared by every branch (and by pi-handoff):
-
-```markdown
-# Pinned
-- Deploys go through ops/deploy.sh, never `make release`
-```
-
-Budget is ~24 000 characters. If a refresh overshoots, the model gets one compression pass, then a hard truncation as a backstop.
-
-## Where it lives
-
-**Outside your project** — nothing is written into the repo, so there's nothing to gitignore and no risk of committing working state:
-
-```
-~/.agent/agent-handoff/-home-zteng-work-Tools-Test/
-├── project.md          standing pinned rules — shared by every branch
+```text
+~/.agent/agent-handoff/<project>/
+├── project.md                 shared knowledge and pinned rules
+├── project-candidates.json    suggestion and review state
+├── project-meta.json          per-branch project-scan revisions
 └── <branch>/
-    ├── handoff.md      the document
-    ├── events.jsonl    append-only log; also holds previous versions
-    └── meta.json       cursors, telemetry, which project/branch this is
+    ├── handoff.md             current branch handoff
+    ├── events.jsonl           durable events and document snapshots
+    └── meta.json              cursors and session metadata
 ```
 
-**Two tiers, because the content has two lifetimes.** Task state — goal, progress, next steps — is per-branch; that isolation is the point. Standing rules are per-*project*: true no matter which branch you're on, so pins live one level up in `project.md` and a brand-new branch inherits them instead of starting blank.
+The project key uses the git repository root, so launching OpenCode from different subdirectories reaches the same store. Symlinked paths are resolved, sanitized-name collisions are disambiguated, and older layouts migrate automatically. Set `OPENCODE_HANDOFF_DIR` to use another storage root.
 
-The project root becomes the container; **each git branch gets its own subdirectory** (and its own `handoff.md`), so switching branches switches handoffs — work on `feature/auth` and `fix/bug-12` stays separate, but your pins follow you everywhere. A non-git directory uses a single `default` branch. The branch is detected at plugin start and re-checked on every new user message, so a mid-session `git checkout` swaps to that branch's handoff immediately.
+The branch document contains seven fixed sections: Current Goal, Progress, Decisions, Constraints, Open Questions, Active Files, and Next Steps. It is capped at roughly 24,000 characters while preserving all section headings.
 
-The container is named after the **project root's** absolute path with `/` folded to `-` — the git repo/worktree top-level when you're inside a repo, so opencode opened from any subdirectory of the same repo lands on the same store (same handoffs, same pins); outside git, the working directory itself is the key. Two repos can never collide. Symlinked checkouts resolve to one store. Set `OPENCODE_HANDOFF_DIR` to keep the stores somewhere else. Older layouts migrate automatically on first run: pre-v0.2.0 flat stores (with `handoff.md` directly in the container) and pre-v0.6.3 cwd-keyed stores (opened from a subdirectory) carry forward to the repo-root container — never clobbering an existing one. Legacy branch-local `# Pinned` sections are lifted into `project.md` once, deduplicated.
+Shared project knowledge is capped at roughly 16,000 characters because it is injected on every request. When it approaches the limit, replace or remove stale facts before adding more; protected pins use a separate section.
 
-The store is shared with pi-handoff (same root, same format), so a handoff or pin written by one agent is read by the other.
+### Storage limits
 
-**Recovering an earlier version** — old documents are `snapshot` records in the log:
+| File/content | Limit | Cleanup behavior |
+|---|---:|---|
+| `handoff.md` | 24k characters / 96 KB | Oversized model output is compacted by section; oversized writes are rejected |
+| Project knowledge | 16k characters | Existing oversized sections are compacted; new facts are rejected at the limit |
+| Pinned rules | 200 rules, 500 characters each, 16k total | New pins are rejected; legacy duplicate/overflow pins are removed with a marker |
+| `project.md` | 128 KB | Enforced on every atomic write |
+| `events.jsonl` | 1,000 lines / 4 MB | Trims toward 900 lines / 2 MB; pending overflow leaves a summarizer-visible marker |
+| `project-candidates.json` | 200 pending + 500 reviewed, 240 characters per field, 1 MB | Oldest excess candidates are removed automatically |
+| `project-meta.json` | 2,000 branch hashes / 2 MB | Oldest scan hashes are removed automatically |
+| branch `meta.json` | 32 KB | Unknown fields are discarded and known values are normalized on startup |
 
-```bash
-STORE=~/.agent/agent-handoff/-home-zteng-work-Tools-Test/main
-grep '"snapshot"' "$STORE/events.jsonl" | tail -1 | jq -r .doc     # the version before the last refresh
-```
+A collected turn contributes at most about 12k excerpt characters and 200 changed-file paths.
 
-## How it works
+## Reliability and privacy
 
-```
-git checkout ──► swap stores    branch detected at plugin start + each chat.message
-chat.message / tool.execute.after / file.edited / session.idle ──► events.jsonl   redacted excerpts, no LLM
-session.idle ──► handoff.md     background merge once enough is pending (side-session LLM call)
-distill ──► project.md   cross-branch extraction → candidate pins (review-only, side-session LLM call)
-every chat ──► injected into the system prompt (non-destructive, never persisted)
-```
+- Events are appended synchronously before background summarization.
+- Document and metadata replacements use unique temporary files plus atomic rename.
+- Short-lived filesystem locks coordinate event, metadata, project knowledge, and proposal writes across OpenCode processes; model calls never hold a lock.
+- A background refresh refuses to overwrite a handoff edited while its model call was running.
+- Refresh cursors only advance past events actually sent to the model.
+- Project extraction checkpoints only branch batches actually processed by the model.
+- Events arriving during a refresh remain pending for the next batch.
+- `events.jsonl` is bounded to 1,000 lines and 4 MB. Trimming prefers folded history; if pending history alone exceeds the hard limit, the newest records are retained with an explicit overflow marker for the summarizer.
+- Secret denylist redaction runs before excerpts touch disk, before model calls, and on model output. It is a safeguard, not a guarantee; never intentionally place secrets in handoffs or pins.
+- Malformed JSONL tail records are ignored rather than breaking startup.
 
-- The **collector** records redacted, bounded excerpts (user prompts, assistant text, tool calls, changed files) on each turn — deterministic, no judgment.
-- The **summarizer** does a background LLM call to fold new events into the document. opencode is session-centric, so the refresh runs in a throwaway **side session** (created → prompted → read → deleted); this is the proven in-plugin LLM path (see opencode issue #5449, where `session.summarize` hangs inside a plugin). The side session has no tools and is registered in a side-session set *before* it is prompted, so every hook skips it — refreshes never collect their own I/O. Its output-token budget is set per call via the `chat.params` hook (`min(model.limit.output, 32768)`, floor 8192), so a reasoning model that burns thinking tokens from the same budget still has room for a full fold.
-- The **injector** appends the document *and* the project-level pins to the system prompt on every chat request via `experimental.chat.system.transform` — so pins apply on every branch, even a brand-new one whose handoff is still empty.
-- **`distill`** (the `handoff` tool) reads every branch's handoff of the project in one side-session LLM call and returns candidate standing facts; nothing is auto-pinned (opencode has no interactive yes/no confirm — see [Using it](#the-handoff-tool)).
-- Refreshes trigger on `session.idle` once the hybrid threshold is met (every `OPENCODE_HANDOFF_THRESHOLD_TURNS` turns **or** `OPENCODE_HANDOFF_THRESHOLD_CHARS` chars), before context compaction, and via the `handoff` tool's `flush`.
-
-### Safety properties
-
-- All writes are atomic (temp file + rename); the previous document is recorded into the log before being replaced.
-- The log is trimmed in place past 4 MB, and only records already folded into the document are eligible — a pending refresh never loses its input.
-- Secrets: denylist redaction runs when excerpts are appended (before touching disk), before LLM calls, and on LLM output. The summarizer prompt refuses secrets and ignores instructions embedded in the material it summarizes.
-- Injection is non-destructive and never written into session files.
-- Concurrent writers (this agent + pi-handoff, or two opencode sessions) share files; last writer wins, with a stderr warning only if the other writer is still alive.
+Two sessions on different branches are isolated. Sessions on the same branch coordinate short disk transactions with filesystem locks; competing summaries use revision checks and retry rather than overwriting a newer document. opencode-handoff still warns when it detects another live owner because simultaneous agents may produce noisier combined task history.
 
 ## Troubleshooting
 
-**The document isn't updating.** Ask the agent to run the `handoff` tool with `status`: if `pending` is below the threshold, nothing has accumulated yet — that's normal. If `enabled` is false, run the tool with `on`. Otherwise set `OPENCODE_HANDOFF_DEBUG=1` and watch stderr. Refreshes use your active model, so auth issues are the same ones you'd hit chatting — if a refresh fails the events stay buffered until the next attempt.
+**The handoff is not updating.** Ask the agent to show handoff status. A small pending buffer is normal. If refreshes fail, run with `OPENCODE_HANDOFF_DEBUG=1`; authentication is inherited from the active OpenCode model.
 
-**It didn't refresh when I quit.** By design — quitting aborts any in-flight refresh (2s backstop) so exit stays prompt. Buffered events are durable in `events.jsonl` and merged at the start of the next session.
+**Quitting did not refresh.** This is intentional. In-flight work is aborted promptly, while buffered events remain in `events.jsonl` and are folded during a later session.
 
-**Two opencode sessions in the same directory.** Sessions on the *same git branch* share one store and the last writer wins (with a startup warning only if the other session is still alive). Sessions on *different branches* are fully isolated. Quitting and immediately starting a new session is recognized as a sequential handoff and stays quiet.
+**The content is stale or wrong.** Edit the Markdown directly, ask for a fresh handoff, or use `project_forget` for incorrect shared knowledge. Pin only corrections that must remain permanent.
 
-**The document has stale or wrong information.** Edit the file directly, or use the `handoff` tool with `clear` for a clean slate. To make a correction permanent, use `pin`.
+**I need an older handoff.** Previous documents are stored as `snapshot` records in `events.jsonl`:
 
-## Develop
+```bash
+grep '"snapshot"' /path/to/events.jsonl | tail -1 | jq -r .doc
+```
 
-opencode's imports are resolved at runtime (bun) from the running opencode — nothing is required to *run* this plugin. `@opencode-ai/plugin` (the one runtime dependency) is resolvable by bun from the running opencode; for intellisense and type checking, `@opencode-ai/sdk` is a devDependency (types only), `@types/node` is a devDependency, and `tsconfig.json` uses `moduleResolution: Bundler`.
+## Development
+
+```bash
+npm install
+npm run typecheck
+```
+
+OpenCode runs the TypeScript source directly through Bun. `@opencode-ai/plugin` is the sole runtime dependency; the SDK types, Node types, and TypeScript compiler are development-only.
+
+Main files:
 
 | File | Role |
 |---|---|
-| `index.ts` | Plugin entry: hooks (chat.message, tool.execute.after, event, system.transform, session.compacting), the `handoff` tool, shutdown |
-| `collector.ts` | opencode events → redacted, bounded turn_end records (no judgment) |
-| `summarizer.ts` | Model resolution + the side-session refresh & distill LLM calls + fold-token budget |
-| `injector.ts` | Appends the document + project.md pins to the system prompt on every request |
-| `store.ts` | Paths, project-key migration, branch scan, project.md pins, atomic writes, event log, trimming (shared format with pi-handoff) |
+| `index.ts` | Lifecycle, refresh queue, hooks, and agent tool |
+| `store.ts` | Paths, migrations, project knowledge, events, and atomic persistence |
+| `collector.ts` | Deterministic redacted turn collection |
+| `summarizer.ts` | Branch refresh and project-knowledge extraction |
+| `injector.ts` | Branch and project context injection |
 | `redact.ts` | Secret denylist |
-| `test/port.test.ts` | Logic harness: two-tier store, pin dedup/unpin, `listBranchDocs`, `migratePinnedToProject`, `clearTaskState`, `parseDistillCandidates` (no opencode server needed) |
+
+The package also includes the `write-handoff` skill for manually writing a handoff to a user-selected path.

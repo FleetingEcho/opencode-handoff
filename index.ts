@@ -24,12 +24,9 @@
  * dir, shared by every branch (and by other agents sharing this store, e.g.
  * pi-handoff), so a brand-new branch inherits them instead of starting blank.
  *
- * Interactive control: opencode plugin-registered slash commands aren't
- * reliably surfaced, so control is exposed as a `handoff` TOOL the agent
- * calls on request (status | flush | pin | unpin | distill | clear | on | off).
- * `distill` scans every branch's handoff and returns candidate standing facts
- * for review — opencode has no interactive yes/no confirm, so nothing is
- * auto-pinned; the user pins the ones they want with action=pin.
+ * Interactive control is exposed as a `handoff` tool. Project extraction scans
+ * changed branch handoffs into a durable review queue; acceptance and rejection
+ * are explicit tool actions because OpenCode has no plugin confirmation dialog.
  *
  * Env: OPENCODE_HANDOFF_MODEL=provider/model-id  OPENCODE_HANDOFF_THRESHOLD_CHARS=8000
  *      OPENCODE_HANDOFF_THRESHOLD_TURNS=3 (0 disables the turn backstop)
@@ -38,13 +35,15 @@
  */
 
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { tool, type Plugin, type PluginInput, type PluginOptions, type Hooks } from "@opencode-ai/plugin";
 import type { Event, Message, OpencodeClient } from "@opencode-ai/sdk";
 import { Collector } from "./collector";
 import { Injector } from "./injector";
-import { HandoffStore, listBranchDocs, migrateProjectKey } from "./store";
-import { runRefresh, runDistill, foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, type ModelRef } from "./summarizer";
+import { redact } from "./redact";
+import { HandoffStore, PROJECT_KNOWLEDGE_CAP_CHARS, PROJECT_SECTIONS, listBranchDocs, migrateProjectKey, type ProjectCandidate, type ProjectSection } from "./store";
+import { runRefresh, runProjectExtraction, foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, type ModelRef } from "./summarizer";
 
 /** Character ceiling: force an early refresh once this many new chars accumulate,
  * even before the turn backstop fires — a safety valve for heavy/monster turns. */
@@ -57,6 +56,7 @@ const TURN_THRESHOLD = (() => {
 const REFRESH_TIMEOUT_MS = 120_000;
 /** Max wait for an in-flight refresh to settle on shutdown (abort fires first; this is a backstop). */
 const SHUTDOWN_GRACE_MS = 2_000;
+const PROJECT_SCAN_BRANCHES_PER_BATCH = 6;
 const DEBUG = () => !!process.env.OPENCODE_HANDOFF_DEBUG;
 const log = (msg: string) => {
 	if (DEBUG()) console.error(`[opencode-handoff] ${msg}`);
@@ -146,6 +146,27 @@ function resolveProjectRoot(cwd: string): string {
 	return root;
 }
 
+/** Branches that still exist locally or as remote-tracking refs. Null means
+ * branch discovery failed, in which case extraction conservatively scans all. */
+function activeGitBranches(cwd: string): Set<string> | null {
+	try {
+		const raw = execSync("git for-each-ref --format=%(refname) refs/heads refs/remotes", {
+			cwd, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 3000,
+		});
+		const out = new Set<string>();
+		for (const ref of raw.split("\n").map((s) => s.trim()).filter(Boolean)) {
+			if (ref.startsWith("refs/heads/")) out.add(ref.slice("refs/heads/".length));
+			else if (ref.startsWith("refs/remotes/")) {
+				const remoteBranch = ref.slice("refs/remotes/".length).replace(/^[^/]+\//, "");
+				if (remoteBranch && remoteBranch !== "HEAD") out.add(remoteBranch);
+			}
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
+
 /** Flatten a Part array to its text parts (TextPart only). */
 function partsToText(parts: unknown[] | undefined): string {
 	if (!Array.isArray(parts)) return "";
@@ -223,7 +244,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		if (!store.meta.endedAt && isPidAlive(store.meta.pid)) {
 			const recent = Date.now() - Date.parse(store.meta.updatedAt || "1970-01-01") < 60_000;
 			if (recent) {
-				log(`another agent updated this handoff <1m ago (pid ${store.meta.pid}) — concurrent writers share files, last writer wins`);
+				log(`another agent updated this handoff <1m ago (pid ${store.meta.pid}) — short writes are locked and competing summaries use revision checks`);
 			}
 		}
 	}
@@ -277,9 +298,11 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		const ac = new AbortController();
 		activeAbort = ac;
 		const p = runExclusive(async () => {
+			let batchRemaining = false;
 			do {
 				try {
 					const r = await runRefresh(s, client, lastModel, directory, opts.timeoutMs ?? REFRESH_TIMEOUT_MS, ac.signal, sideSessionIds);
+					batchRemaining = !!r?.remaining;
 					if (r?.modelSource) lastModelSource = r.modelSource;
 					lastRefreshOutcome = r?.skipped ? "skipped" : "refreshed";
 					errors = 0;
@@ -291,7 +314,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					}
 					break;
 				}
-			} while (!ac.signal.aborted && shouldAutoRefresh(s.pendingChars, s.turnsSinceRefresh));
+			} while (!ac.signal.aborted && (shouldAutoRefresh(s.pendingChars, s.turnsSinceRefresh) || (!!opts.force && batchRemaining)));
 		});
 		inFlight = p.catch(() => {});
 		void p.finally(() => {
@@ -317,6 +340,70 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		store.clearTaskState(); // pins live in project.md and are not this branch's task state
 		store.markRefreshed(store.meta.nextSeq - 1); // pre-clear events are not re-merged
 		store.saveMetaSync();
+	}
+
+	function pendingProjectText(): string {
+		const pending = store.readProjectCandidates().filter((c) => c.status === "suggested");
+		if (!pending.length) return "opencode-handoff project: no suggestions awaiting review";
+		return [
+			`opencode-handoff project — ${pending.length} suggestion(s) awaiting review:`,
+			...pending.map((c, i) => `${i + 1}. [${c.id} ${c.action ?? "add"}/${c.section}] ${c.target ? `${c.target} → ` : ""}${c.statement}\n   evidence: ${c.evidence || "derived from branch handoff"}\n   branches: ${c.branches.join(", ") || "unspecified"}`),
+			"Use project_accept or project_reject with the number, id prefix, or a unique statement substring.",
+		].join("\n");
+	}
+
+	function selectProjectCandidate(selector: string): { candidate?: ProjectCandidate; error?: string } {
+		const pending = store.readProjectCandidates().filter((c) => c.status === "suggested");
+		const n = Number.parseInt(selector, 10);
+		if (/^\d+$/.test(selector) && n >= 1 && n <= pending.length) return { candidate: pending[n - 1] };
+		const needle = selector.trim().toLowerCase();
+		const hits = pending.filter((c) => c.id.startsWith(needle) || c.statement.toLowerCase().includes(needle));
+		if (hits.length === 1) return { candidate: hits[0] };
+		return { error: hits.length ? `selector is ambiguous (${hits.length} matches)` : "no pending suggestion matches" };
+	}
+
+	async function refreshProjectKnowledge(includeArchived: boolean): Promise<string> {
+		if (inFlight) await inFlight.catch(() => {});
+		const result = await runExclusive(async () => {
+			const storedDocs = listBranchDocs(resolveProjectRoot(directory));
+			const active = includeArchived ? null : activeGitBranches(directory);
+			const docs = active === null ? storedDocs : storedDocs.filter((d) => d.branch === currentBranch || d.branch === "default" || active.has(d.branch));
+			if (!docs.length) return "no branch handoff has durable content yet";
+			const oldHashes = store.projectScanHashes();
+			const nextHashes = { ...oldHashes };
+			const changed = docs.filter((d) => oldHashes[d.branch] !== createHash("sha256").update(d.doc).digest("hex"));
+			if (!changed.length) return "all branch handoffs already scanned";
+			let candidates = store.readProjectCandidates();
+			const currentKnowledge = store.readProjectKnowledge().split("\n").filter((line) => line.startsWith("- "));
+			const considered = new Set(candidates.map((c) => c.statement));
+			let added = 0;
+			let invalidated = 0;
+			let modelSource = "unknown model";
+			for (let offset = 0; offset < changed.length; offset += PROJECT_SCAN_BRANCHES_PER_BATCH) {
+				const batch = changed.slice(offset, offset + PROJECT_SCAN_BRANCHES_PER_BATCH);
+				const res = await runProjectExtraction(batch, currentKnowledge, [...considered], store.pinnedNotes(), client, lastModel, directory, REFRESH_TIMEOUT_MS, undefined, sideSessionIds);
+				modelSource = res.modelSource;
+				const byId = new Map(candidates.map((c) => [c.id, c]));
+				for (const c of res.candidates) {
+					if (c.action === "invalidate") {
+						const prior = candidates.find((item) => item.status === "suggested" && item.statement.toLowerCase() === c.target?.toLowerCase());
+						if (prior) { prior.status = "rejected"; invalidated++; }
+						continue;
+					}
+					const id = createHash("sha256").update(`${c.action}\0${c.target ?? ""}\0${c.statement}`.toLowerCase()).digest("hex").slice(0, 16);
+					if (byId.has(id)) continue;
+					byId.set(id, { ...c, action: c.action as ProjectCandidate["action"], id, createdAt: new Date().toISOString(), status: "suggested" });
+					considered.add(c.statement); added++;
+				}
+				candidates = [...byId.values()];
+				store.saveProjectCandidates(candidates);
+				for (const doc of batch) nextHashes[doc.branch] = createHash("sha256").update(doc.doc).digest("hex");
+				store.saveProjectScanHashes(nextHashes);
+			}
+			const archived = storedDocs.length - docs.length;
+			return `scanned ${changed.length} changed handoff(s) via ${modelSource}; ${added} new suggestion(s)${invalidated ? `, ${invalidated} withdrawn` : ""}${archived ? `; ${archived} archived/deleted branch store(s) skipped` : ""}`;
+		});
+		return result ?? "another handoff operation is still running";
 	}
 
 	// ------------------------------------------------------------- hooks
@@ -471,20 +558,23 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	hooks.tool = {
 		handoff: tool({
 			description:
-				"Inspect and curate this project's persistent memory — the auto-maintained handoff.md (per branch) plus project.md standing rules shared by every branch and by other agents sharing this store (e.g. pi-handoff). " +
-				"Actions: 'status' (stats, store path, current pins), 'flush' (force a handoff.md refresh now — costs one background model call; rarely needed, e.g. before a risky operation), 'pin' (record a standing project rule — requires 'note'; applies on every branch; re-pinning is a no-op), 'unpin' (remove one — 'note' is a substring match; an ambiguous match removes nothing and lists the candidates), 'distill' (scan every branch's handoff and extract candidate standing facts — returns them for review; nothing is auto-pinned, so pin the ones you want with action=pin), 'clear' (start a fresh handoff for a new task — pins are unaffected), 'on' / 'off' (toggle collection, refresh, and injection). " +
+				"Inspect and curate persistent memory: handoff.md is branch task state; project.md contains reviewed project-wide knowledge plus protected pinned rules. " +
+				"Actions: status, flush, project (review pending suggestions), project_refresh, project_propose, project_accept, project_reject, project_add, project_forget, pin, unpin, clear, on, off. " +
+				"Use project_propose for reusable architecture, conventions, workflows, decisions with rationale, and recurring pitfalls; these wait for user review. " +
 				"WHEN TO PIN, on your own initiative: you are encouraged to pin without being asked when you learn something GENERAL about this project — true on every branch, still true after the current task, and costly to rediscover. Good pins: the actual command to run tests or the dev server when it is not obvious; where a shared library/component lives; deploy and release rules; hard prohibitions ('never edit src/generated/'); a stated user preference about how to work in this repo. " +
 				"Do NOT pin: anything about the current task or its progress (the handoff records that automatically), anything specific to one branch, one-off decisions, transient state, anything already stated in AGENTS.md/CLAUDE.md/README (it is already in your context), or secrets. " +
 				"Pins are permanent, apply to every branch, and are never rewritten by the summarizer — so prefer one durable sentence over a running commentary, and when in doubt, do not pin. " +
 				"Auto-collection, auto-refresh, and auto-injection run regardless of this tool.",
 			args: {
 				action: tool.schema
-					.enum(["status", "flush", "pin", "unpin", "distill", "clear", "on", "off"])
+					.enum(["status", "flush", "project", "project_refresh", "project_propose", "project_accept", "project_reject", "project_add", "project_forget", "pin", "unpin", "clear", "on", "off"])
 					.describe("What to do with the handoff document."),
+				section: tool.schema.enum(PROJECT_SECTIONS).optional().describe("project.md section for project_propose/project_add; defaults to Conventions."),
+				all: tool.schema.boolean().optional().describe("For project_refresh: include archived/deleted branch stores."),
 				note: tool.schema
 					.string()
 					.optional()
-					.describe("For action=pin: the standing project rule to record (applies on every branch). For action=unpin: a substring identifying which pin to remove."),
+					.describe("Note, fact, substring, or candidate selector required by the selected action."),
 			},
 			async execute(args, _ctx) {
 				switch (args.action) {
@@ -503,15 +593,57 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 							`  branch: ${currentBranch}`,
 							`  project: ${m.projectPath || directory}`,
 							`  enabled: ${m.enabled}   queue: ${busy ? "running" : "idle"}`,
-							`  events: ${m.nextSeq - 1} · pending ${kb(store.pendingChars)} · ${store.turnsSinceRefresh} turns (fold ≥${TURN_THRESHOLD} turns or ≥${kb(CHAR_THRESHOLD)} chars)`,
+							`  events: ${m.eventLineCount}/1000 lines · latest seq ${m.nextSeq - 1} · pending ${kb(store.pendingChars)} · ${store.turnsSinceRefresh} turns (fold ≥${TURN_THRESHOLD} turns or ≥${kb(CHAR_THRESHOLD)} chars)`,
 							`  handoff.md: ${kb(size)} (refreshed at seq ${m.lastRefreshedSeq})`,
 							`  pinned: ${pins.length} project-level note(s) in ${store.projectDocPath}`,
+							`  project knowledge: ${store.readProjectKnowledge().split("\n").filter((line) => line.startsWith("- ")).length} fact(s) · ${store.readProjectCandidates().filter((c) => c.status === "suggested").length} suggestion(s)`,
 							...pins.map((n) => `    ${n}`),
 							`  summarizer: ${m.summarizerUsage.calls} calls, ${m.summarizerUsage.totalTokens} tokens${lastModelSource ? `, last via ${lastModelSource}` : ""}${lastFoldBudget != null ? `, fold budget ${lastFoldBudget} tokens` : ""}`,
 						].join("\n");
 					}
 					case "flush":
 						return `opencode-handoff: ${await flushNow()}`;
+					case "project":
+						return pendingProjectText();
+					case "project_refresh":
+						return `opencode-handoff project: ${await refreshProjectKnowledge(!!args.all)}`;
+					case "project_propose": {
+						const statement = args.note ? redact(args.note.replace(/\s+/g, " ").trim()).slice(0, 240).trim() : "";
+						if (!statement) return "opencode-handoff: project_propose requires note";
+						const id = createHash("sha256").update(statement.toLowerCase()).digest("hex").slice(0, 16);
+						const candidates = store.readProjectCandidates();
+						if (candidates.some((c) => c.id === id) || store.readProjectKnowledge().toLowerCase().includes(statement.toLowerCase())) return "opencode-handoff: project knowledge already recorded or proposed";
+						candidates.push({ id, section: (args.section as ProjectSection | undefined) ?? "Conventions", statement, evidence: "Proposed by the active agent from current work; awaiting user review.", branches: [currentBranch || "default"], createdAt: new Date().toISOString(), status: "suggested", action: "add" });
+						store.saveProjectCandidates(candidates);
+						return `Queued project knowledge ${id} for user review.`;
+					}
+					case "project_accept":
+					case "project_reject": {
+						if (!args.note?.trim()) return `opencode-handoff: ${args.action} requires a candidate number, id, or unique substring`;
+						const selected = selectProjectCandidate(args.note);
+						if (!selected.candidate) return `opencode-handoff project: ${selected.error}`;
+						const candidates = store.readProjectCandidates();
+						const candidate = candidates.find((c) => c.id === selected.candidate!.id)!;
+						if (args.action === "project_reject") candidate.status = "rejected";
+						else {
+							const applied = store.applyProjectCandidate(candidate);
+							candidate.status = applied.applied ? "accepted" : "rejected";
+							if (!applied.applied) { store.saveProjectCandidates(candidates); return `opencode-handoff project: could not apply — ${applied.reason}`; }
+						}
+						store.saveProjectCandidates(candidates);
+						return `opencode-handoff project: ${args.action === "project_accept" ? "applied" : "rejected"} ${candidate.id}`;
+					}
+					case "project_add": {
+						if (!args.note?.trim()) return "opencode-handoff: project_add requires note";
+						if (store.appendProjectKnowledge((args.section as ProjectSection | undefined) ?? "Conventions", args.note)) return "opencode-handoff project: added";
+						return store.readProjectKnowledge().length >= PROJECT_KNOWLEDGE_CAP_CHARS ? "opencode-handoff project: knowledge is at its 16k limit" : "opencode-handoff project: already present";
+					}
+					case "project_forget": {
+						if (!args.note?.trim()) return "opencode-handoff: project_forget requires a unique substring";
+						const result = store.removeProjectKnowledge(args.note);
+						if (result.removed) return `opencode-handoff project: removed ${result.removed}`;
+						return result.candidates.length > 1 ? `opencode-handoff project: ambiguous — nothing removed:\n${result.candidates.join("\n")}` : "opencode-handoff project: no matching knowledge";
+					}
 					case "pin": {
 						if (!args.note) return "opencode-handoff: action=pin requires a 'note'";
 						if (!store.appendPinned(args.note))
@@ -526,30 +658,6 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 						if (candidates.length > 1)
 							return `"${args.note}" matches ${candidates.length} pins — nothing removed (ambiguous matches never delete). Be more specific:\n${candidates.join("\n")}`;
 						return `No pin matches "${args.note}". Current pins:\n${store.pinnedNotes().join("\n") || "(none)"}`;
-					}
-					case "distill": {
-						// Don't race a background refresh: let any in-flight fold finish first
-						// (distill runs during the turn, before the next session.idle, so no
-						// new refresh can start under it). Distill only READS branch docs +
-						// makes one side-session LLM call; it writes nothing — the user pins
-						// via action=pin.
-						if (inFlight) await inFlight.catch(() => {});
-						const docs = listBranchDocs(resolveProjectRoot(directory));
-						if (docs.length === 0) return "opencode-handoff: no branch handoffs with content yet — nothing to distill";
-						const pins = store.pinnedNotes();
-						let res;
-						try {
-							res = await runDistill(docs, pins, client, lastModel, directory, REFRESH_TIMEOUT_MS, undefined, sideSessionIds);
-						} catch (e) {
-							return `opencode-handoff distill failed: ${e instanceof Error ? e.message : e}`;
-						}
-						if (res.candidates.length === 0)
-							return `opencode-handoff: ${docs.length} branch handoff(s) scanned via ${res.modelSource} — no standing facts beyond the ${pins.length} existing pin(s)`;
-						return [
-							`opencode-handoff distill — ${res.candidates.length} candidate standing fact(s) from ${docs.length} branch handoff(s) via ${res.modelSource}.`,
-							`Nothing is auto-pinned. Review the list and pin the ones you want with action=pin (I can do this for you — tell me which numbers):`,
-							...res.candidates.map((c, i) => `${i + 1}. ${c}`),
-						].join("\n");
 					}
 					case "clear":
 						clearHandoff();
