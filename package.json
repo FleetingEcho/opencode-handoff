@@ -1,6 +1,6 @@
 {
   "name": "opencode-handoff",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "type": "module",
   "description": "Persistent branch handoffs plus reviewed project-wide knowledge for OpenCode, stored outside the repository and shared with pi-handoff.",
   "license": "MIT",

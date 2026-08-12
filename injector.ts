@@ -20,6 +20,33 @@ interface CacheEntry {
 export class Injector {
 	private cache = new Map<string, CacheEntry>();
 
+	/**
+	 * Session-stable snapshot of the injected text.
+	 *
+	 * This block sits at the FRONT of the provider's cached prefix. Rebuilding it
+	 * per request means every background fold rewrites that prefix, invalidating
+	 * the prompt cache for the WHOLE conversation — re-paying full input price
+	 * for every earlier message, which costs far more than the fold that caused
+	 * it. Between folds the text is identical anyway, so the rebuild bought
+	 * nothing and the cache miss was pure loss.
+	 *
+	 * So it is built once and frozen for the session. Nothing is lost by going
+	 * stale: the model lived through the turns a fold summarises, so re-injecting
+	 * them tells it what it already knows. `invalidate()` is called only where
+	 * the frozen text genuinely stops matching the conversation — after a
+	 * compaction (that history has left the window) and after a clear (the
+	 * document it described is gone). A branch switch builds a new Injector.
+	 *
+	 * Here the block goes into the SYSTEM PROMPT, which is the first thing the
+	 * provider hashes — so a rebuild invalidates everything without exception.
+	 */
+	private frozen: string | null = null;
+
+	/** Drop the snapshot so the next request rebuilds it from disk. */
+	invalidate(): void {
+		this.frozen = null;
+	}
+
 	constructor(private store: HandoffStore) {}
 
 	private readFresh(path: string): string {
@@ -43,6 +70,7 @@ export class Injector {
 	 * are worth injecting even on a brand-new branch whose handoff is still empty.
 	 */
 	buildSystemAddendum(): string | null {
+		if (this.frozen) return this.frozen;
 		const handoff = this.readFresh(this.store.handoffPath);
 		const projectKnowledge = this.store.readProjectKnowledge();
 		const pins = this.store.pinnedNotes();
@@ -61,12 +89,15 @@ export class Injector {
 			: "";
 		const pinned = pins.length ? `\n\n<pinned-rules>\n${pins.join("\n")}\n</pinned-rules>` : "";
 
-		return `The branch handoff and shared project knowledge follow. The branch handoff describes current task state. Project knowledge describes durable architecture, conventions, workflows, decisions, and pitfalls shared by every branch. Pinned rules are user-managed hard constraints. Use all three as authoritative prior context; do not confuse project-wide knowledge with current branch progress.
+		// Only a non-null build is frozen: a session that starts with an empty
+		// handoff must keep looking until there is something to inject.
+		this.frozen = `The branch handoff and shared project knowledge follow. The branch handoff describes current task state. Project knowledge describes durable architecture, conventions, workflows, decisions, and pitfalls shared by every branch. Pinned rules are user-managed hard constraints. Use all three as authoritative prior context; do not confuse project-wide knowledge with current branch progress.
 
 <branch-handoff file="${this.store.handoffPath}">
 
 ${body}
 
 </branch-handoff>${project}${pinned}`;
+		return this.frozen;
 	}
 }

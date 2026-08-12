@@ -28,29 +28,37 @@
  * changed branch handoffs into a durable review queue; acceptance and rejection
  * are explicit tool actions because OpenCode has no plugin confirmation dialog.
  *
- * Env: OPENCODE_HANDOFF_MODEL=provider/model-id  OPENCODE_HANDOFF_THRESHOLD_CHARS=8000
- *      OPENCODE_HANDOFF_THRESHOLD_TURNS=3 (0 disables the turn backstop)
+ * `handoff` action=pause mutes recording for the rest of this plugin instance:
+ * nothing is collected, so the paused stretch leaves no trace to filter out
+ * later, while injection keeps working so the agent still READS the existing
+ * documents. Work buffered before the pause survives and folds in after
+ * action=resume. The flag is in-memory only, so restarting opencode always
+ * resumes recording.
+ *
+ * Env: OPENCODE_HANDOFF_MODEL=provider/model-id  OPENCODE_HANDOFF_THRESHOLD_CHARS=24000
+ *      OPENCODE_HANDOFF_THRESHOLD_TURNS=20 (0 disables the turn backstop)
  *      OPENCODE_HANDOFF_DIR=<dir>  OPENCODE_HANDOFF_DEBUG=1
  *      OPENCODE_HANDOFF_EXIT_CLEAR_LINES=0  (default off — store is shared)
  */
 
 import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { tool, type Plugin, type PluginInput, type PluginOptions, type Hooks } from "@opencode-ai/plugin";
 import type { Event, Message, OpencodeClient } from "@opencode-ai/sdk";
 import { Collector } from "./collector";
 import { Injector } from "./injector";
 import { redact } from "./redact";
-import { HandoffStore, PROJECT_KNOWLEDGE_CAP_CHARS, PROJECT_SECTIONS, listBranchDocs, migrateProjectKey, type ProjectCandidate, type ProjectSection } from "./store";
+import { HandoffStore, PROJECT_KNOWLEDGE_CAP_CHARS, PROJECT_SECTIONS, listBranchDocs, migrateProjectKey, orphanSubdirStores, storeHome, type ProjectCandidate, type ProjectSection } from "./store";
 import { runRefresh, runProjectExtraction, foldBudget, FOLD_BUDGET_FLOOR, FOLD_BUDGET_CAP, type ModelRef } from "./summarizer";
 
 /** Character ceiling: force an early refresh once this many new chars accumulate,
  * even before the turn backstop fires — a safety valve for heavy/monster turns. */
-const CHAR_THRESHOLD = Math.max(200, Number(process.env.OPENCODE_HANDOFF_THRESHOLD_CHARS ?? 8_000) || 8_000);
+const CHAR_THRESHOLD = Math.max(200, Number(process.env.OPENCODE_HANDOFF_THRESHOLD_CHARS ?? 24_000) || 24_000);
 /** Turn backstop: auto-refresh every this many turns. 0 disables it (chars only). */
 const TURN_THRESHOLD = (() => {
-	const n = Math.floor(Number(process.env.OPENCODE_HANDOFF_THRESHOLD_TURNS ?? 3));
+	const n = Math.floor(Number(process.env.OPENCODE_HANDOFF_THRESHOLD_TURNS ?? 20));
 	return Number.isFinite(n) && n >= 0 ? n : 3;
 })();
 const REFRESH_TIMEOUT_MS = 120_000;
@@ -117,6 +125,27 @@ function detectBranch(cwd: string): string {
 	}
 }
 
+/**
+ * Nearest ancestor of `cwd` (inclusive) containing a `.git` entry, or null.
+ *
+ * `.git` may be a directory (ordinary clone) or a FILE holding `gitdir: …`
+ * (linked worktree, submodule); either way the directory holding it is that
+ * checkout's top level, which is what we key the store on. Pure filesystem —
+ * no subprocess, and unaffected by git's safe.directory refusal or a missing
+ * git binary, both of which silently downgrade `git rev-parse` to a per-
+ * subdirectory store.
+ */
+function findGitRoot(cwd: string): string | null {
+	let dir = resolve(cwd);
+	// Stop at the filesystem root: dirname("/") === "/" (and "C:\\" on Windows).
+	for (;;) {
+		if (existsSync(join(dir, ".git"))) return dir;
+		const parent = dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
+}
+
 /** cwd -> project root cache: repo membership of a directory doesn't change mid-session. */
 const projectRootCache = new Map<string, string>();
 
@@ -126,21 +155,29 @@ const projectRootCache = new Map<string, string>();
  * the repo must not mint a second project with its own handoffs and pins —
  * the repo is the project, wherever inside it you stood when you launched.
  * Cached per cwd; a `git init` mid-session is picked up on the next session.
+ *
+ * The `.git` walk decides it whenever one is found; `git rev-parse` is only a
+ * fallback for the exotic cases the walk can't see (GIT_DIR / GIT_WORK_TREE
+ * pointing elsewhere). Doing it in that order also spares the common case a
+ * subprocess.
  */
 function resolveProjectRoot(cwd: string): string {
 	const hit = projectRootCache.get(cwd);
 	if (hit) return hit;
-	let root = cwd;
-	try {
-		const top = execSync("git rev-parse --show-toplevel", {
-			cwd,
-			stdio: ["ignore", "pipe", "ignore"],
-			encoding: "utf8",
-			timeout: 2000,
-		}).trim();
-		if (top) root = top;
-	} catch {
-		// not a repo — the working directory itself is the project
+	const gitRoot = findGitRoot(cwd);
+	let root = gitRoot ?? cwd;
+	if (!gitRoot) {
+		try {
+			const top = execSync("git rev-parse --show-toplevel", {
+				cwd,
+				stdio: ["ignore", "pipe", "ignore"],
+				encoding: "utf8",
+				timeout: 2000,
+			}).trim();
+			if (top) root = top;
+		} catch {
+			// not a repo — the working directory itself is the project
+		}
 	}
 	projectRootCache.set(cwd, root);
 	return root;
@@ -191,6 +228,14 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	const sideSessionIds = new Set<string>();
 	let lastModel: ModelRef | null = null;
 	let turnCounter = 0;
+	/**
+	 * Session-scoped mute (`handoff` action=pause). Deliberately in-memory and
+	 * never persisted: it dies with this plugin instance, so a pause can't
+	 * outlive the opencode run it was meant for. Suppresses collection and
+	 * refresh only — injection stays on, so the agent keeps reading handoff.md
+	 * and project.md.
+	 */
+	let paused = false;
 	/** Last output-token budget applied to a summarizer side session (set by the
 	 * chat.params hook, surfaced in `handoff status`). */
 	let lastFoldBudget: number | null = null;
@@ -284,12 +329,15 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	}
 
 	function drain(opts: { force?: boolean; anyPending?: boolean; timeoutMs?: number } = {}): Promise<unknown> | null {
-		if (!store.meta.enabled) return null;
+		// While paused only an explicit force may fold — in practice just a
+		// `handoff` flush the user asked for; every automatic caller checks
+		// `paused` before reaching this point.
+		if (paused && !opts.force) return null;
 		if (busy) return inFlight; // coalesce; pending work still tracked via pendingChars/turnsSinceRefresh
 		const wanted = opts.force
 			? store.pendingChars > 0 || !!opts.anyPending
 			: shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh);
-		if (DEBUG()) console.error(`[opencode-handoff] drain(force=${!!opts.force},anyPending=${!!opts.anyPending}) enabled=${store.meta.enabled} busy=${busy} pending=${store.pendingChars} turns=${store.turnsSinceRefresh} (fold ≥${TURN_THRESHOLD} turns or ≥${CHAR_THRESHOLD} chars) wanted=${wanted} lastModel=${lastModel ? lastModel.providerID+'/'+lastModel.modelID : 'null'}`);
+		if (DEBUG()) console.error(`[opencode-handoff] drain(force=${!!opts.force},anyPending=${!!opts.anyPending}) paused=${paused} busy=${busy} pending=${store.pendingChars} turns=${store.turnsSinceRefresh} (fold ≥${TURN_THRESHOLD} turns or ≥${CHAR_THRESHOLD} chars) wanted=${wanted} lastModel=${lastModel ? lastModel.providerID+'/'+lastModel.modelID : 'null'}`);
 		if (!wanted) return null;
 
 		// Pin the store: a mid-turn branch switch reassigns the outer `store` var,
@@ -328,8 +376,12 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		const done = drain({ force: true, anyPending: true });
 		if (!done) return "nothing to flush (no new events or no model yet)";
 		await done;
+		// A flush is always an explicit request, so it is honoured while paused —
+		// this tool is the only control surface opencode gives the user. It can
+		// only fold pre-pause events, since nothing is collected during a pause.
+		const pausedNote = paused ? " (recording is paused; only events from before the pause were folded)" : "";
 		switch (lastRefreshOutcome) {
-			case "refreshed": return `handoff.md refreshed${lastModelSource ? ` via ${lastModelSource}` : ""}`;
+			case "refreshed": return `handoff.md refreshed${lastModelSource ? ` via ${lastModelSource}` : ""}${pausedNote}`;
 			case "skipped": return "nothing to flush (no new events or no model yet)";
 			case "failed": return `refresh failed (set OPENCODE_HANDOFF_DEBUG=1 for details)${errors ? ` — ${errors} error(s)` : ""}`;
 		}
@@ -338,6 +390,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	function clearHandoff(): void {
 		store.appendEvent({ sessionId: store.meta.sessionId, turn: -1, type: "clear" });
 		store.clearTaskState(); // pins live in project.md and are not this branch's task state
+		injector.invalidate(); // the document the snapshot described is gone
 		store.markRefreshed(store.meta.nextSeq - 1); // pre-clear events are not re-merged
 		store.saveMetaSync();
 	}
@@ -418,7 +471,9 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 			// `git checkout`); swap before capturing so this turn's prompt lands
 			// in the new branch's store.
 			await maybeSwapBranch();
-			if (!store.meta.enabled) return;
+			// Buffering the prompt while paused would flush it into the FIRST
+			// post-resume turn — exactly the gap content the pause leaves out.
+			if (paused) return;
 			if (inp.model) lastModel = { providerID: inp.model.providerID, modelID: inp.model.modelID };
 			if (DEBUG()) console.error(`[opencode-handoff] chat.message sid=${inp.sessionID?.slice(0,12)} branch=${currentBranch} model=${inp.model ? inp.model.providerID+'/'+inp.model.modelID : 'undefined'} parts=${output.parts?.length}`);
 			const text = partsToText(output.parts as any);
@@ -431,7 +486,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	/** Tool finished: record name + args digest + output. */
 	hooks["tool.execute.after"] = async (inp, output) => {
 		try {
-			if (!store.meta.enabled) return;
+			if (paused) return;
 			if (inp.sessionID && sideSessionIds.has(inp.sessionID)) return;
 			const meta = output.metadata as any;
 			const isError = (meta?.exitCode ?? 0) !== 0 || meta?.error === true;
@@ -443,9 +498,10 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 
 	/** Inject the handoff into the system prompt on every chat request. */
 	hooks["experimental.chat.system.transform"] = async (inp, output) => {
-		if (DEBUG()) console.error(`[opencode-handoff] system.transform fired sid=${inp.sessionID?.slice(0,12)} enabled=${store.meta.enabled} systemLen=${output.system?.length}`);
+		if (DEBUG()) console.error(`[opencode-handoff] system.transform fired sid=${inp.sessionID?.slice(0,12)} paused=${paused} systemLen=${output.system?.length}`);
 		try {
-			if (!store.meta.enabled) return;
+			// Injection deliberately survives a pause: pausing stops WRITING the
+			// handoff, it does not blind the agent to what is already recorded.
 			if (inp.sessionID && sideSessionIds.has(inp.sessionID)) return;
 			const add = injector.buildSystemAddendum();
 			if (add) {
@@ -488,10 +544,16 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	 * turns, and carry the handoff into the compaction context. */
 	hooks["experimental.session.compacting"] = async (_inp, output) => {
 		try {
-			if (!store.meta.enabled) return;
-			await drain({ force: true })?.catch(() => {});
+			// Carry the documents into the compaction context even while paused;
+			// only the fold is suppressed, and pre-pause events stay durable in
+			// events.jsonl.
+			if (!paused) await drain({ force: true })?.catch(() => {});
 			const add = injector.buildSystemAddendum();
 			if (add) output.context.push(add);
+			// The conversation this snapshot was allowed to go stale against is
+			// about to be replaced, so the next request must rebuild it. The cache
+			// is cold after a compaction anyway, making this the free moment.
+			injector.invalidate();
 		} catch (e) {
 			log(String(e));
 		}
@@ -500,7 +562,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	/** System events: assistant text, file edits, turn boundaries, compaction. */
 	hooks.event = async ({ event }: { event: Event }) => {
 		try {
-			if (!store.meta.enabled) return;
+			if (paused) return;
 			switch (event.type) {
 				case "message.updated": {
 					const info = (event as any).properties?.info as Message | undefined;
@@ -559,7 +621,8 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 		handoff: tool({
 			description:
 				"Inspect and curate persistent memory: handoff.md is branch task state; project.md contains reviewed project-wide knowledge plus protected pinned rules. " +
-				"Actions: status, flush, project (review pending suggestions), project_refresh, project_propose, project_accept, project_reject, project_add, project_forget, pin, unpin, clear, on, off. " +
+				"Actions: status, flush, project (review pending suggestions), project_refresh, project_propose, project_accept, project_reject, project_add, project_forget, pin, unpin, clear, pause, resume. " +
+				"Only use pause/resume when the USER asks to stop or restart recording; pause mutes collection for the rest of this opencode run, and the existing documents keep being injected while it is paused. " +
 				"Use project_propose for reusable architecture, conventions, workflows, decisions with rationale, and recurring pitfalls; these wait for user review. " +
 				"WHEN TO PIN, on your own initiative: you are encouraged to pin without being asked when you learn something GENERAL about this project — true on every branch, still true after the current task, and costly to rediscover. Good pins: the actual command to run tests or the dev server when it is not obvious; where a shared library/component lives; deploy and release rules; hard prohibitions ('never edit src/generated/'); a stated user preference about how to work in this repo. " +
 				"Do NOT pin: anything about the current task or its progress (the handoff records that automatically), anything specific to one branch, one-off decisions, transient state, anything already stated in AGENTS.md/CLAUDE.md/README (it is already in your context), or secrets. " +
@@ -567,7 +630,7 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 				"Auto-collection, auto-refresh, and auto-injection run regardless of this tool.",
 			args: {
 				action: tool.schema
-					.enum(["status", "flush", "project", "project_refresh", "project_propose", "project_accept", "project_reject", "project_add", "project_forget", "pin", "unpin", "clear", "on", "off"])
+					.enum(["status", "flush", "project", "project_refresh", "project_propose", "project_accept", "project_reject", "project_add", "project_forget", "pin", "unpin", "clear", "pause", "resume"])
 					.describe("What to do with the handoff document."),
 				section: tool.schema.enum(PROJECT_SECTIONS).optional().describe("project.md section for project_propose/project_add; defaults to Conventions."),
 				all: tool.schema.boolean().optional().describe("For project_refresh: include archived/deleted branch stores."),
@@ -592,12 +655,16 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 							`opencode-handoff — store: ${store.root}`,
 							`  branch: ${currentBranch}`,
 							`  project: ${m.projectPath || directory}`,
-							`  enabled: ${m.enabled}   queue: ${busy ? "running" : "idle"}`,
+							`  recording: ${paused ? "paused (this opencode run; injection still active)" : "yes"}   queue: ${busy ? "running" : "idle"}`,
 							`  events: ${m.eventLineCount}/1000 lines · latest seq ${m.nextSeq - 1} · pending ${kb(store.pendingChars)} · ${store.turnsSinceRefresh} turns (fold ≥${TURN_THRESHOLD} turns or ≥${kb(CHAR_THRESHOLD)} chars)`,
 							`  handoff.md: ${kb(size)} (refreshed at seq ${m.lastRefreshedSeq})`,
 							`  pinned: ${pins.length} project-level note(s) in ${store.projectDocPath}`,
 							`  project knowledge: ${store.readProjectKnowledge().split("\n").filter((line) => line.startsWith("- ")).length} fact(s) · ${store.readProjectCandidates().filter((c) => c.status === "suggested").length} suggestion(s)`,
 							...pins.map((n) => `    ${n}`),
+							...(() => {
+								const orphans = orphanSubdirStores(resolveProjectRoot(directory));
+								return orphans.length ? [`  orphaned: ${orphans.length} store(s) keyed to a subdirectory of this repo are not being read:`, ...orphans.map((path) => `    ${path}`)] : [];
+							})(),
 							`  summarizer: ${m.summarizerUsage.calls} calls, ${m.summarizerUsage.totalTokens} tokens${lastModelSource ? `, last via ${lastModelSource}` : ""}${lastFoldBudget != null ? `, fold budget ${lastFoldBudget} tokens` : ""}`,
 						].join("\n");
 					}
@@ -662,14 +729,21 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 					case "clear":
 						clearHandoff();
 						return "opencode-handoff: clear. Fresh handoff.md ready for the next task (pins are unaffected).";
-					case "on":
-						store.meta.enabled = true;
-						store.saveMetaSync();
-						return "opencode-handoff: enabled";
-					case "off":
-						store.meta.enabled = false;
-						store.saveMetaSync();
-						return "opencode-handoff: disabled (no collection, refresh, or injection)";
+					case "pause": {
+						// In-memory only: the mute dies with this plugin instance, and
+						// nothing is collected while it holds, so the paused stretch
+						// leaves no trace to filter out on resume. Events buffered
+						// BEFORE the pause stay durable and fold in afterwards.
+						if (paused) return "opencode-handoff: already paused — use action=resume to start recording again";
+						paused = true;
+						if (activeAbort) activeAbort.abort(new Error("opencode-handoff: paused"));
+						return "opencode-handoff: paused — this conversation is not being recorded until action=resume. The existing handoff and project knowledge are still injected, and work buffered before now is kept.";
+					}
+					case "resume": {
+						if (!paused) return "opencode-handoff: already recording";
+						paused = false;
+						return "opencode-handoff: recording again — nothing from the paused stretch was written.";
+					}
 				}
 			},
 		}),
@@ -703,6 +777,14 @@ const plugin: Plugin = async (input: PluginInput, _options?: PluginOptions): Pro
 	}
 
 	log(`started: branch=${currentBranch} root=${store.root} events=${store.meta.nextSeq - 1} pending=${store.pendingChars}`);
+	// Stores left behind by launches from inside the repo before repo-root keying.
+	// stderr only — opencode gives a plugin no user-facing notification channel,
+	// and `handoff status` repeats it where the user will actually look.
+	{
+		const orphans = orphanSubdirStores(resolveProjectRoot(directory));
+		if (orphans.length > 0)
+			log(`${orphans.length} older handoff store(s) keyed to a subdirectory of this repo are not being read: ${orphans.join(", ")} — this run uses the repo root; import anything worth keeping with handoff project_add, or delete those directories under ${storeHome()}`);
+	}
 	return hooks;
 };
 

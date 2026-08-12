@@ -63,19 +63,21 @@ check("floor 8192 < cap 32768", FOLD_BUDGET_FLOOR === 8192 && FOLD_BUDGET_CAP ==
 
 // ---------------------------------------------------------------------------
 console.log("\nshouldAutoRefresh (pi v0.5.0 hybrid trigger):");
-check("CHAR_THRESHOLD default 8000", CHAR_THRESHOLD === 8000, `got ${CHAR_THRESHOLD}`);
-check("TURN_THRESHOLD default 3", TURN_THRESHOLD === 3, `got ${TURN_THRESHOLD}`);
+check("CHAR_THRESHOLD default 24000", CHAR_THRESHOLD === 24000, `got ${CHAR_THRESHOLD}`);
+check("TURN_THRESHOLD default 20", TURN_THRESHOLD === 20, `got ${TURN_THRESHOLD}`);
 check("0 chars / 0 turns -> no", !shouldAutoRefresh(0, 0));
 check("4000 chars / 1 turn -> no", !shouldAutoRefresh(4000, 1));
-check("100 chars / 3 turns -> yes (turn backstop)", shouldAutoRefresh(100, 3));
-check("100 chars / 2 turns -> no", !shouldAutoRefresh(100, 2));
-check("8000 chars / 0 turns -> yes (char ceiling)", shouldAutoRefresh(8000, 0));
-check("7999 chars / 0 turns -> no", !shouldAutoRefresh(7999, 0));
-check("20000 chars / 0 turns -> yes", shouldAutoRefresh(20000, 0));
-check("8000 chars / 3 turns -> yes", shouldAutoRefresh(8000, 3));
+// Written against the constants, not literals: the OR semantics are what this
+// pins down, and they must survive a change to either default.
+check("few chars / TURN_THRESHOLD turns -> yes (turn backstop)", shouldAutoRefresh(100, TURN_THRESHOLD));
+check("few chars / TURN_THRESHOLD-1 turns -> no", !shouldAutoRefresh(100, TURN_THRESHOLD - 1));
+check("CHAR_THRESHOLD chars / 0 turns -> yes (char ceiling)", shouldAutoRefresh(CHAR_THRESHOLD, 0));
+check("CHAR_THRESHOLD-1 chars / 0 turns -> no", !shouldAutoRefresh(CHAR_THRESHOLD - 1, 0));
+check("far over the char ceiling / 0 turns -> yes", shouldAutoRefresh(CHAR_THRESHOLD * 2, 0));
+check("both thresholds met -> yes", shouldAutoRefresh(CHAR_THRESHOLD, TURN_THRESHOLD));
 // TURN_THRESHOLD=0 semantics (chars only): turn backstop disabled when 0.
 const turnsOnly = (c: number) => c >= CHAR_THRESHOLD; // 0 > 0 is false -> turn term drops out
-check("TURN_THRESHOLD=0 leaves only the char ceiling", !turnsOnly(100) && turnsOnly(8000));
+check("TURN_THRESHOLD=0 leaves only the char ceiling", !turnsOnly(100) && turnsOnly(24000));
 
 // ---------------------------------------------------------------------------
 console.log("\nresolveModel (env override, via subprocess — CONFIGURED is import-time):");
@@ -124,13 +126,16 @@ store.appendEvent({ sessionId: "s1", turn: -1, type: "pin", note: "remember this
 eq("pin does not bump turnsSinceRefresh", store.turnsSinceRefresh, beforeTurns);
 eq("pin does not bump pendingChars", store.pendingChars, beforePending);
 
-// 2 turns < 3 threshold, small chars -> not yet
-check("2 turns / small chars -> shouldAutoRefresh no", !shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh));
+// Below the turn threshold, with excerpts small enough not to trip the char
+// ceiling -> not yet.
+check("under the turn threshold / small chars -> shouldAutoRefresh no", !shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh));
 
-// 3rd turn_end -> turn backstop fires
-store.appendEvent({ sessionId: "s1", turn: 2, type: "turn_end", excerpts: [{ role: "user", text: "x" }] });
-eq("after 3 turn_end: turnsSinceRefresh = 3", store.turnsSinceRefresh, 3);
-check("3 turns -> shouldAutoRefresh yes (turn backstop)", shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh));
+// One turn_end per iteration until the turn backstop fires.
+for (let t = store.turnsSinceRefresh; t < TURN_THRESHOLD; t++) {
+	store.appendEvent({ sessionId: "s1", turn: t, type: "turn_end", excerpts: [{ role: "user", text: "x" }] });
+}
+eq("turnsSinceRefresh reaches TURN_THRESHOLD", store.turnsSinceRefresh, TURN_THRESHOLD);
+check("TURN_THRESHOLD turns -> shouldAutoRefresh yes (turn backstop)", shouldAutoRefresh(store.pendingChars, store.turnsSinceRefresh));
 
 // markRefreshed resets both cursors
 const lastSeq = store.meta.nextSeq - 1;
@@ -182,7 +187,11 @@ check("splitPinned pinned present (legacy doc)", pinned !== null && pinned.inclu
 check("hasRealContent skeleton-only -> false", HandoffStore.hasRealContent(HANDOFF_SECTIONS.map((s) => `# ${s}\n`).join("\n")) === false);
 check("hasRealContent with body -> true", HandoffStore.hasRealContent("# Current Goal\n- did real work here\n\n# Pinned\n\n- a pin") === true);
 
-check("HANDOFF_CAP_CHARS 24000", HANDOFF_CAP_CHARS === 24000);
+// Deliberately literals, unlike the threshold checks above: all four plugins
+// share one store, so a document one agent writes must not be a document
+// another truncates. These values are a cross-repo contract — if you change one
+// here, change it in pi/claude/codex/antigravity too.
+check("HANDOFF_CAP_CHARS 16000", HANDOFF_CAP_CHARS === 16000);
 check("NEW_EVENTS_CAP_CHARS 30000", NEW_EVENTS_CAP_CHARS === 30000);
 
 process.env.OPENCODE_HANDOFF_DIR = prevDir;

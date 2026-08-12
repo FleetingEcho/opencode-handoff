@@ -33,6 +33,14 @@ Normally, just work. A background refresh runs roughly every three turns, sooner
 
 OpenCode exposes plugin control through the agent-facing `handoff` tool rather than plugin slash commands. Ask naturally—for example, “show handoff status”, “refresh the handoff now”, or “start a fresh handoff”—and the agent invokes the corresponding action.
 
+### Pausing
+
+Ask the agent to “pause the handoff” when you want a stretch of conversation left out. Nothing is collected and no refresh runs while paused, so the paused stretch leaves nothing behind — there is no gap content to filter out afterwards. Work buffered *before* the pause is kept and folds in once you say “resume the handoff”.
+
+Injection keeps working while paused, so the agent still reads the existing `handoff.md` and `project.md`, and pins, `project_add`, and an explicit `flush` still work — pausing suppresses automatic recording, not deliberate actions.
+
+A pause lasts only for the current opencode run. Restarting always resumes recording, so a pause can never silently mute a project forever.
+
 On the next session, start with “keep going” or “what’s left?”; the previous branch handoff is already in context.
 
 ## Shared project knowledge
@@ -71,7 +79,7 @@ You normally do not need to write tool-call JSON. Tell the agent what you want i
 | `status` | Inspect the current store, branch, queue, and suggestions | “Show handoff status.” |
 | `flush` | Refresh the current branch handoff immediately | “Refresh the current branch handoff now.” |
 | `clear` | Start a fresh branch handoff while keeping project knowledge and pins | “Start a fresh handoff.” |
-| `on`, `off` | Enable or disable collection, refresh, and injection | “Turn handoff on.” / “Turn handoff off.” |
+| `pause`, `resume` | Stop and restart recording for this opencode run; injection stays active | “Pause the handoff.” / “Resume the handoff.” |
 | `project` | Review pending suggestions; performs no automatic acceptance | “Review pending project suggestions.” |
 | `project_refresh` | Extract changed active branches; optional `all=true` includes archived stores | “Refresh project knowledge from changed branches.” |
 | `project_propose` | Queue durable knowledge discovered during current work; accepts `note` and optional `section` | “Propose ‘Events are durable pending-work records’ under Architecture.” |
@@ -98,9 +106,11 @@ All files live outside the project:
     └── meta.json              cursors and session metadata
 ```
 
-The project key uses the git repository root, so launching OpenCode from different subdirectories reaches the same store. Symlinked paths are resolved, sanitized-name collisions are disambiguated, and older layouts migrate automatically. Set `OPENCODE_HANDOFF_DIR` to use another storage root.
+The project key uses the git repository root, so launching OpenCode from different subdirectories reaches the same store. The root is found by walking up from the working directory to the nearest `.git` (a directory, or the file used by worktrees and submodules); `git rev-parse` is only a fallback, so detection still works when git is absent or refuses the directory as dubiously owned. Outside a repository the working directory itself is the key. Symlinked paths are resolved, sanitized-name collisions are disambiguated, and older layouts migrate automatically. Set `OPENCODE_HANDOFF_DIR` to use another storage root.
 
-The branch document contains seven fixed sections: Current Goal, Progress, Decisions, Constraints, Open Questions, Active Files, and Next Steps. It is capped at roughly 24,000 characters while preserving all section headings.
+If older stores keyed to a subdirectory of the current repo are still on disk — from launches predating repo-root keying, or from a period when git detection was failing — `handoff status` lists them. Nothing is moved or deleted automatically: copy anything worth keeping across with `project_add`, then remove those directories yourself.
+
+The branch document contains seven fixed sections: Current Goal, Progress, Decisions, Constraints, Open Questions, Active Files, and Next Steps. It is capped at roughly 16,000 characters while preserving all section headings.
 
 Shared project knowledge is capped at roughly 16,000 characters because it is injected on every request. When it approaches the limit, replace or remove stale facts before adding more; protected pins use a separate section.
 
