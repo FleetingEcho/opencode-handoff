@@ -11,7 +11,7 @@ Add the plugin to `~/.config/opencode/opencode.json` (or a project's `opencode.j
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["git@github.com:FleetingEcho/opencode-handoff.git"]
+  "plugin": ["git@github.com:FleetingEcho/opencode-handoff.git#v1.1.0"]
 }
 ```
 
