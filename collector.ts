@@ -5,15 +5,13 @@
  * Performs NO semantic judgment: decisions/progress extraction is the
  * refresher's job. Everything the collector does is deterministic.
  *
- * Event sources (wired in index.ts):
- *   chat.message                 → onUserPrompt (the user's prompt text)
- *   event "message.updated"      → onAssistantText (assistant role, completed)
- *   tool.execute.after           → onToolResult (tool name + args + output)
- *   event "file.edited"          → trackFileEdit (changed-file accounting)
- *   event "session.idle"         → onTurnEnd (assembles + appends one record)
+ * OpenCode 2.3 sources (wired in index.ts):
+ *   session.hook("prompt")          → one session's user input
+ *   session.context                → assistant steps bounded by the prompt ID
+ *   tool.hook("execute.after")      → tool details for that session
+ *   experimental.idle/failure      → preserve the completed or incomplete turn
  *
- * Events from the summarizer's own side session are filtered out in index.ts
- * before reaching the collector, so refreshes never feed themselves.
+ * Stateless background generation creates no sessions or collection events.
  */
 
 import { redact } from "./redact";
@@ -47,6 +45,14 @@ function argsDigest(args: unknown): string {
 	const m = s.match(/"?(?:path|file|command|pattern|query|url)"?\s*[:=]\s*"([^"]+)"/i);
 	if (m) return truncate(m[1], TOOL_ARGS_DIGEST_MAX);
 	return truncate(s, TOOL_ARGS_DIGEST_MAX);
+}
+
+interface TurnRecord {
+	record: Omit<HandoffEvent, "seq" | "schemaVersion" | "timestamp">;
+	users: number;
+	assistants: number;
+	tools: number;
+	files: string[];
 }
 
 export class Collector {
@@ -92,13 +98,19 @@ export class Collector {
 		if (path) this.turnChangedFiles.add(path);
 	}
 
-	/** session.idle: assemble + append one redacted turn_end event. Returns it (index triggers a drain). */
-	onTurnEnd(turn: number): HandoffEvent {
+	/** Build one bounded record without clearing buffers until persistence succeeds. */
+	private buildTurnRecord(turn: number, sessionId: string, outcome: "completed" | "error" | "aborted"): TurnRecord {
 		const excerpts: Excerpt[] = [];
-
-		for (const userText of this.pendingUser.splice(0)) excerpts.push({ role: "user", text: userText });
-		for (const t of this.assistantTexts.splice(0)) excerpts.push({ role: "assistant", text: t });
-		for (const te of this.toolExcerpts.splice(0)) excerpts.push(te);
+		if (outcome !== "completed") {
+			excerpts.push({
+				role: "tool",
+				toolName: "opencode-handoff",
+				text: `[turn ${outcome}; tool changes below may have happened, but do not treat the assistant response as completed work]`,
+			});
+		}
+		for (const userText of this.pendingUser) excerpts.push({ role: "user", text: userText });
+		for (const text of this.assistantTexts) excerpts.push({ role: "assistant", text });
+		excerpts.push(...this.toolExcerpts);
 
 		let keptChars = 0;
 		const bounded: Excerpt[] = [];
@@ -117,15 +129,40 @@ export class Collector {
 		if (bounded.length < excerpts.length)
 			bounded.push({ role: "tool", toolName: "opencode-handoff", text: `[${excerpts.length - bounded.length} additional excerpts omitted from this turn]` });
 
-		const changedFiles = [...this.turnChangedFiles].slice(0, CHANGED_FILES_MAX);
-		this.turnChangedFiles.clear();
+		return {
+			record: {
+				sessionId,
+				turn,
+				type: "turn_end",
+				excerpts: bounded,
+				changedFiles: [...this.turnChangedFiles].slice(0, CHANGED_FILES_MAX),
+			},
+			users: this.pendingUser.length,
+			assistants: this.assistantTexts.length,
+			tools: this.toolExcerpts.length,
+			files: [...this.turnChangedFiles].slice(0, CHANGED_FILES_MAX),
+		};
+	}
 
-		return this.store.appendEvent({
-			sessionId: this.store.meta.sessionId,
-			turn,
-			type: "turn_end",
-			excerpts: bounded,
-			changedFiles,
-		});
+	private commitTurn(turn: TurnRecord): void {
+		this.pendingUser.splice(0, turn.users);
+		this.assistantTexts.splice(0, turn.assistants);
+		this.toolExcerpts.splice(0, turn.tools);
+		for (const file of turn.files) this.turnChangedFiles.delete(file);
+	}
+
+	onTurnEnd(turn: number, sessionId = this.store.meta.sessionId, outcome: "completed" | "error" | "aborted" = "completed"): HandoffEvent {
+		const record = this.buildTurnRecord(turn, sessionId, outcome);
+		const event = this.store.appendEvent(record.record);
+		this.commitTurn(record);
+		return event;
+	}
+
+	/** Preserve every buffered excerpt if the lock wait or disk write fails. */
+	async onTurnEndAsync(turn: number, sessionId = this.store.meta.sessionId, outcome: "completed" | "error" | "aborted" = "completed"): Promise<HandoffEvent> {
+		const record = this.buildTurnRecord(turn, sessionId, outcome);
+		const event = await this.store.appendEventAsync(record.record);
+		this.commitTurn(record);
+		return event;
 	}
 }

@@ -10,17 +10,16 @@
     "./server": "./index.ts"
   },
   "main": "./index.ts",
-  "dependencies": {
-    "@opencode-ai/plugin": "^1.18.10"
-  },
-  "//dependencies": "Exactly one runtime dependency: @opencode-ai/plugin is the only package imported for a value. The SDK, Node types, and TypeScript compiler are development-only.",
+  "//dependencies": "@opencode/plugin 2.3.0 is the only runtime API dependency. Node types and the TypeScript compiler are development-only.",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun run test/port.test.ts"
+    "test": "bun test"
   },
   "devDependencies": {
-    "@opencode-ai/sdk": "^1.18.10",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.3.0"
   }
 }

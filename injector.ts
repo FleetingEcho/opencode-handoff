@@ -1,10 +1,9 @@
 /**
- * Injector — appends the current handoff.md to the system prompt on every
- * chat request, via opencode's `experimental.chat.system.transform` hook.
+ * Injector — appends the current handoff.md to system parts on primary model
+ * requests through OpenCode 2.3's `ctx.session.hook("context")` API.
  *
- * The hook mutates `output.system` (a string array) in place; the appended
- * content is never persisted into the session — it's recomputed from the file
- * on disk each call, so it's always as fresh as the latest refresh.
+ * The outgoing system parts are request-scoped, not persisted history. A frozen
+ * snapshot protects prompt caches until compaction or an explicit memory edit.
  */
 
 import { readFileSync, statSync } from "node:fs";
@@ -72,8 +71,7 @@ export class Injector {
 	buildSystemAddendum(): string | null {
 		if (this.frozen) return this.frozen;
 		const handoff = this.readFresh(this.store.handoffPath);
-		const projectKnowledge = this.store.readProjectKnowledge();
-		const pins = this.store.pinnedNotes();
+		const { knowledge: projectKnowledge, pins } = this.store.parseProjectDoc(this.readFresh(this.store.projectDocPath));
 		if (!HandoffStore.hasRealContent(handoff) && !HandoffStore.hasRealContent(projectKnowledge) && pins.length === 0) return null;
 
 		const body =

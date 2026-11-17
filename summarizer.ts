@@ -3,17 +3,16 @@
  *
  * Never blocks the agent loop; callers serialize execution via a queue.
  *
- * LLM call strategy: opencode is session-centric — there is no "call a model
- * directly" API. The proven in-plugin path (see opencode issue #5449, where
- * session.summarize hangs inside a plugin) is to spin up a throwaway SIDE
- * SESSION, send the refresh prompt to it, read the assistant reply, and delete
- * the session. The side session has no tools and is filtered out of collection
- * so refreshes never feed themselves.
+ * OpenCode 2.3 stateless generation creates no session or history, invokes no
+ * tools, emits no collection events, and avoids the old side-session polling.
  */
 
 import { redact } from "./redact";
 import { HANDOFF_CAP_CHARS, HANDOFF_SECTIONS, NEW_EVENTS_CAP_CHARS, PROJECT_SECTIONS, HandoffStore, type HandoffEvent, type ProjectSection } from "./store";
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
+
+/** Only the stateless OpenCode 2.3 generator used by background operations. */
+export type GenerateContext = Pick<PluginContext["experimental"], "generate">;
 
 /** A provider+model pair, as captured from the chat.message hook. */
 export type ModelRef = { providerID: string; modelID: string };
@@ -58,17 +57,8 @@ export function foldBudget(limitOutput: number | undefined | null): number {
 	return Math.min(lim, FOLD_BUDGET_CAP);
 }
 
-/** Resolve after `ms`, aborted early if `signal` fires. Best-effort (no reject). */
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-	return new Promise((r) => {
-		if (signal?.aborted) return r();
-		const t = setTimeout(r, ms);
-		signal?.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
-	});
-}
-
 // ---------------------------------------------------------------------------
-// Low-level call (side session)
+// Low-level stateless call
 // ---------------------------------------------------------------------------
 
 interface LlmResult {
@@ -77,113 +67,32 @@ interface LlmResult {
 	modelSource: string;
 }
 
-/** Extract text from a Part array (TextPart only; reasoning/step parts ignored). */
-function partsToText(parts: unknown[] | undefined): string {
-	if (!Array.isArray(parts)) return "";
-	const out: string[] = [];
-	for (const p of parts as any[]) {
-		if (p && p.type === "text" && typeof p.text === "string") out.push(p.text);
-	}
-	return out.join("\n").trim();
-}
-
 async function callLlm(
-	client: OpencodeClient,
+	ctx: GenerateContext,
 	model: ModelRef,
 	systemPrompt: string,
 	userText: string,
-	directory: string,
 	timeoutMs: number,
-	abortSignal: AbortSignal | undefined,
-	sideSessionIds: Set<string>,
+	abortSignal?: AbortSignal,
 ): Promise<LlmResult> {
 	const ac = new AbortController();
 	const timer = setTimeout(() => ac.abort(new Error(`opencode-handoff: summarizer timed out after ${timeoutMs}ms`)), timeoutMs);
+	const onAbort = () => ac.abort(abortSignal?.reason);
 	if (abortSignal) {
-		if (abortSignal.aborted) ac.abort(abortSignal.reason);
-		else abortSignal.addEventListener("abort", () => ac.abort(abortSignal.reason), { once: true });
+		if (abortSignal.aborted) onAbort();
+		else abortSignal.addEventListener("abort", onAbort, { once: true });
 	}
-
-	let sid: string | undefined;
 	try {
-		// 1) create a throwaway session in this project's directory
-		const created = await client.session.create({
-			body: { title: "opencode-handoff refresh" },
-			query: { directory },
-			signal: ac.signal,
-		} as any);
-		sid = (created as any).data?.id;
-		if (!sid) throw new Error(`opencode-handoff: could not create summarizer session (${(created as any).error?.message ?? "no id"})`);
-		// Register the side session BEFORE prompting so every hook can skip it
-		// (collection) and the chat.params budget hook (see index.ts) can target it.
-		// Without this the summarizer would collect its own refresh I/O.
-		sideSessionIds.add(sid);
-
-		// 2) send the refresh prompt (no tools, custom system) and read the reply
-		const prompted = await client.session.prompt({
-			body: {
-				model: { providerID: model.providerID, modelID: model.modelID },
-				system: systemPrompt,
-				tools: {},
-				parts: [{ type: "text", text: userText }],
-			},
-			path: { id: sid },
-			signal: ac.signal,
-		} as any);
-		// The prompt call may return with the USER message (info.role=user) before
-		// the assistant has finished, or with a still-streaming assistant message.
-		// Only trust a reply whose assistant message is COMPLETED — otherwise we'd
-		// grab a partial (mid-stream) document and truncated token usage. The side
-		// session has no tools, so its completed assistant turn is the full reply.
-		const dInfo = (prompted as any).data?.info;
-		const dParts = (prompted as any).data?.parts ?? [];
-		let text = "";
-		let usage: LlmResult["usage"] | undefined;
-		if (dInfo?.role === "assistant" && dInfo.time?.completed) {
-			text = partsToText(dParts);
-			usage = dInfo.tokens as LlmResult["usage"] | undefined;
-		}
-		if (DEBUG()) {
-			const types = dParts.map((p: any) => p.type).join(",") || "(none)";
-			console.error(`[opencode-handoff] side-session prompt returned info.role=${dInfo?.role} completed=${!!dInfo?.time?.completed} parts=[${types}] textLen=${text.length}`);
-		}
-
-		// Poll session.messages until a COMPLETED assistant message with text lands.
-		// (The prompt call above starts the turn; we just wait for it to finish.)
-		if (!text) {
-			const deadline = Date.now() + timeoutMs;
-			let attempt = 0;
-			while (Date.now() < deadline && !ac.signal.aborted) {
-				if (attempt++ > 0) await sleep(250, ac.signal);
-				const msgs = await client.session.messages({ path: { id: sid }, signal: ac.signal } as any);
-				const list = ((msgs as any).data ?? []) as Array<{ info: { role: string; time?: { completed?: number }; tokens?: any }; parts: any[] }>;
-				if (DEBUG()) console.error(`[opencode-handoff] poll #${attempt} msgs=${list.length} roles=${list.map((m) => m.info?.role).join(",") || "(none)"} aborted=${ac.signal.aborted}`);
-				for (let i = list.length - 1; i >= 0; i--) {
-					const m = list[i];
-					if (m.info?.role === "assistant" && m.info.time?.completed) {
-						const t = partsToText(m.parts);
-						if (t) { text = t; usage = m.info.tokens as LlmResult["usage"] | undefined; break; }
-					}
-				}
-				if (text) break;
-			}
-		}
+		const response = await ctx.generate.text({
+			model: { providerID: model.providerID, id: model.modelID },
+			prompt: `${systemPrompt}\n\n---\n\n${userText}`,
+		}, { signal: ac.signal });
+		const text = response.text.trim();
 		if (!text) throw new Error("opencode-handoff: summarizer returned empty text");
-
-		if (DEBUG()) console.error(`[opencode-handoff] side-session reply textLen=${text.length} head=${JSON.stringify(text.slice(0, 120))}`);
-
-		return { text, usage, modelSource: modelSource(model) };
+		return { text, modelSource: modelSource(model) };
 	} finally {
 		clearTimeout(timer);
-		// best-effort cleanup; never throw from here
-		if (sid) {
-			sideSessionIds.delete(sid);
-			try {
-				await client.session.delete({ path: { id: sid } } as any);
-			} catch {
-				// session is ephemeral; leaving it is harmless
-			}
-		}
+		abortSignal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -238,46 +147,41 @@ Rules:
 - Wrap the final document in <document></document> tags. No commentary outside the tags.`;
 }
 
-function serializeEvents(events: HandoffEvent[], cap = true): string {
-	const lines: string[] = [];
-	for (const ev of events) {
-		if (ev.type === "pin") {
-			lines.push(`[#${ev.seq} ${ev.timestamp}] PINNED NOTE ADDED: ${ev.note}`);
-			continue;
-		}
-		if (ev.type !== "turn_end") {
-			lines.push(`[#${ev.seq} ${ev.timestamp}] LIFECYCLE: ${ev.type}`);
-			continue;
-		}
-		lines.push(`[#${ev.seq} ${ev.timestamp}] turn ${ev.turn}`);
-		for (const e of ev.excerpts ?? []) {
-			const who = e.role === "tool" ? `TOOL(${e.toolName})` : e.role.toUpperCase();
-			lines.push(`${who}: ${e.text}`);
-		}
-		if (ev.changedFiles?.length) lines.push(`CHANGED FILES: ${ev.changedFiles.join(", ")}`);
-	}
-	let text = lines.join("\n\n");
-	if (cap && text.length > NEW_EVENTS_CAP_CHARS) {
-		const head = Math.floor(NEW_EVENTS_CAP_CHARS * 0.3);
-		const tail = NEW_EVENTS_CAP_CHARS - head;
-		text =
-			text.slice(0, head) +
-			`\n\n[... ${text.length - head - tail} chars elided ...]\n\n` +
-			text.slice(text.length - tail);
-	}
-	return text;
+function capSerializedEvents(text: string): string {
+	if (text.length <= NEW_EVENTS_CAP_CHARS) return text;
+	const head = Math.floor(NEW_EVENTS_CAP_CHARS * 0.3);
+	const tail = NEW_EVENTS_CAP_CHARS - head;
+	return text.slice(0, head) +
+		`\n\n[... ${text.length - head - tail} chars elided ...]\n\n` +
+		text.slice(text.length - tail);
 }
 
-function refreshBatch(events: HandoffEvent[]): HandoffEvent[] {
+function serializeEvent(ev: HandoffEvent): string {
+	if (ev.type === "pin") return `[#${ev.seq} ${ev.timestamp}] PINNED NOTE ADDED: ${ev.note}`;
+	if (ev.type !== "turn_end") return `[#${ev.seq} ${ev.timestamp}] LIFECYCLE: ${ev.type}`;
+	const lines = [`[#${ev.seq} ${ev.timestamp}] turn ${ev.turn}`];
+	for (const e of ev.excerpts ?? []) {
+		const who = e.role === "tool" ? `TOOL(${e.toolName})` : e.role.toUpperCase();
+		lines.push(`${who}: ${e.text}`);
+	}
+	if (ev.changedFiles?.length) lines.push(`CHANGED FILES: ${ev.changedFiles.join(", ")}`);
+	return lines.join("\n\n");
+}
+
+/** Select a whole-event batch and serialize each event only once. */
+function refreshBatch(events: HandoffEvent[]): { events: HandoffEvent[]; text: string } {
 	const batch: HandoffEvent[] = [];
+	const chunks: string[] = [];
 	let chars = 0;
 	for (const event of events) {
-		const eventChars = serializeEvents([event], false).length + (batch.length ? 2 : 0);
+		const text = serializeEvent(event);
+		const eventChars = text.length + (batch.length ? 2 : 0);
 		if (batch.length > 0 && chars + eventChars > NEW_EVENTS_CAP_CHARS) break;
 		batch.push(event);
+		chunks.push(text);
 		chars += eventChars;
 	}
-	return batch;
+	return { events: batch, text: capSerializedEvents(chunks.join("\n\n")) };
 }
 
 export interface OpOutcome {
@@ -289,21 +193,20 @@ export interface OpOutcome {
 
 export async function runRefresh(
 	store: HandoffStore,
-	client: OpencodeClient,
+	ctx: GenerateContext,
 	lastModel: ModelRef | null,
-	directory: string,
 	timeoutMs: number,
-	abortSignal: AbortSignal | undefined,
-	sideSessionIds: Set<string>,
+	abortSignal?: AbortSignal,
 ): Promise<OpOutcome> {
 	const model = resolveModel(lastModel);
 	if (!model) return { skipped: true }; // no model seen yet — wait until the user sends a message
 
 	const pendingEvents = store.readEventsSince(store.meta.lastRefreshedSeq).filter((e) => e.type === "turn_end" || e.type === "pin");
 	if (pendingEvents.length === 0) return { skipped: true };
-	const events = refreshBatch(pendingEvents);
+	const { events, text: serializedEvents } = refreshBatch(pendingEvents);
 
 	const sourceDocument = store.readHandoff();
+	const sourceClearSeq = store.latestClearSeq();
 	const { body } = store.splitPinned(redact(sourceDocument));
 	const projectKnowledge = store.readProjectKnowledge();
 	const pins = store.pinnedNotes();
@@ -316,7 +219,7 @@ ${body.trim() || "(empty — first refresh)"}
 </current_document>
 
 <new_events>
-${serializeEvents(events)}
+${serializedEvents}
 </new_events>
 
 Merge the new events into the handoff document.`;
@@ -330,7 +233,7 @@ Merge the new events into the handoff document.`;
 		totalUsage.totalTokens += u.totalTokens ?? (u.input ?? 0) + (u.output ?? 0);
 	};
 
-	const res = await callLlm(client, model, systemPrompt, userText, directory, timeoutMs, abortSignal, sideSessionIds);
+	const res = await callLlm(ctx, model, systemPrompt, userText, timeoutMs, abortSignal);
 	acc(res.usage);
 	let doc = extractDocument(res.text);
 	if (!hasAllSections(doc)) throw new Error("opencode-handoff: summarizer output missing required sections");
@@ -338,14 +241,12 @@ Merge the new events into the handoff document.`;
 	// One compress round if the model blew the budget.
 	if (doc.length > HANDOFF_CAP_CHARS) {
 		const shrink = await callLlm(
-			client,
+			ctx,
 			model,
 			`${systemPrompt}\n\nThe document is OVERSIZED. Tighten it aggressively: keep every section heading, drop the least important details, prefer paths over quoted content. Hard limit ${HANDOFF_CAP_CHARS} characters.`,
 			`<document>\n${doc}\n</document>`,
-			directory,
 			timeoutMs,
 			abortSignal,
-			sideSessionIds,
 		);
 		acc(shrink.usage);
 		const shrunk = extractDocument(shrink.text);
@@ -354,7 +255,7 @@ Merge the new events into the handoff document.`;
 
 	doc = fitDocument(doc);
 
-	store.writeHandoff(redact(doc), { snapshot: true, expectedCurrent: sourceDocument });
+	store.writeHandoff(redact(doc), { snapshot: true, expectedCurrent: sourceDocument, expectedClearSeq: sourceClearSeq });
 	store.markRefreshed(events[events.length - 1].seq);
 	store.recordUsage(totalUsage);
 	store.saveMetaSync();
@@ -412,12 +313,10 @@ export async function runProjectExtraction(
 	currentKnowledge: string[],
 	alreadyConsidered: string[],
 	protectedPins: string[],
-	client: OpencodeClient,
+	ctx: GenerateContext,
 	lastModel: ModelRef | null,
-	directory: string,
 	timeoutMs: number,
-	abortSignal: AbortSignal | undefined,
-	sideSessionIds: Set<string>,
+	abortSignal?: AbortSignal,
 ): Promise<ProjectExtractionResult> {
 	let blob = docs
 		.map((d) =>
@@ -436,14 +335,12 @@ export async function runProjectExtraction(
 	const model = resolveModel(lastModel);
 	if (!model) throw new Error("opencode-handoff: no model available for project extraction (send a message first)");
 	const res = await callLlm(
-		client,
+		ctx,
 		model,
 		projectExtractionSystemPrompt(),
 		`${existingBlock}${consideredBlock}${pinsBlock}<branch_handoffs>\n${redact(blob)}\n</branch_handoffs>\n\nExtract durable project knowledge candidates.`,
-		directory,
 		timeoutMs,
 		abortSignal,
-		sideSessionIds,
 	);
 
 	const norm = (s: string) => s.replace(/^-\s*/, "").trim().toLowerCase();
