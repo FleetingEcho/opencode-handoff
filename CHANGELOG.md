@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
 ### Changed
 
+- Build and test against `@opencode/plugin` 2.5.1 (type-check and all tests pass); the minimum supported OpenCode stays 2.3.0.
 - Migrate the entry point, lifecycle, tool registration, and hooks to the native OpenCode 2.3 V2 plugin API.
 - Replace throwaway summarizer sessions and polling with stateless `experimental.generate.text` calls and request cancellation.
 - Isolate collectors by session, retain partial buffers until durable append succeeds, and drain pending appends during cleanup.
